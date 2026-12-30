@@ -275,3 +275,24 @@ def to_local(ts: str | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone().strftime(fmt)
+
+
+# ── Cost helpers for SQL result rows ──────────────────────────────────────────
+
+def _row_get(r, key, default=0):
+    try:
+        v = r[key]
+    except (KeyError, IndexError):
+        return default
+    return default if v is None else v
+
+
+def row_cost(r) -> float:
+    """Cost of a result row with model, inp, out, cr, cc and optional cc1h columns."""
+    return calc_cost(_row_get(r, "model", None), _row_get(r, "inp"), _row_get(r, "out"),
+                     _row_get(r, "cr"), _row_get(r, "cc"), _row_get(r, "cc1h"))
+
+
+def sum_cost(rows) -> float:
+    """Total cost of rows that are already split by model."""
+    return sum(row_cost(r) for r in rows)

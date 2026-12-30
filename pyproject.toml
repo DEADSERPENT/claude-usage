@@ -66,4 +66,5 @@ py-modules = [
   "insights",
   "updater",
   "mcp_server",
+  "costs",
 ]

@@ -115,8 +115,10 @@ def analyze(db_path: Path = DB_PATH, days: int = 30) -> dict:
     - cache_thrashing: profiler output for sessions with creation-heavy, read-light cache use
     """
     if not db_path.exists():
-        return {"suggestions": [], "model_breakdown": {}, "potential_savings": 0,
-                "cache_efficiency": {}, "cache_thrash_sessions": [], "cache_thrashing": []}
+        return {"suggestions": [], "model_breakdown": {}, "tier_usage": {},
+                "potential_savings": 0, "total_cost": 0,
+                "cache_efficiency": {}, "cache_thrash_sessions": [], "cache_thrashing": [],
+                "analysis_period_days": days}
 
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -127,6 +129,7 @@ def analyze(db_path: Path = DB_PATH, days: int = 30) -> dict:
         SELECT COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+               SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                COUNT(*) as turns,
                COUNT(DISTINCT session_id) as sessions
         FROM turns
@@ -212,7 +215,7 @@ def analyze(db_path: Path = DB_PATH, days: int = 30) -> dict:
     for r in model_rows:
         tier = _model_tier(r["model"])
         cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0,
-                         r["cr"] or 0, r["cc"] or 0)
+                         r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
         total_cost += cost
         tokens = (r["inp"] or 0) + (r["out"] or 0)
 

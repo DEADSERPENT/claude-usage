@@ -54,7 +54,7 @@ def _today_stats(db_path: Path) -> dict:
                SUM(input_tokens)          as inp,
                SUM(output_tokens)         as out,
                SUM(cache_read_tokens)     as cr,
-               SUM(cache_creation_tokens) as cc,
+               SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                COUNT(*)                   as turns
         FROM turns
         WHERE date(timestamp, 'localtime') = ?
@@ -69,7 +69,7 @@ def _today_stats(db_path: Path) -> dict:
         cr  = r["cr"]  or 0;  cc  = r["cc"]  or 0
         total_tokens += inp + out
         total_turns  += r["turns"]
-        total_cost   += calc_cost(r["model"], inp, out, cr, cc)
+        total_cost   += calc_cost(r["model"], inp, out, cr, cc, r["cc1h"] or 0)
 
     return {
         "daily_cost_usd": round(total_cost, 6),

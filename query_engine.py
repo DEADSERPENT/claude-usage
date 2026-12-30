@@ -113,6 +113,8 @@ def _evaluate_condition(row: dict, cond: dict) -> bool:
         actual = row.get("total_input_tokens", 0) or 0
     elif field == "output":
         actual = row.get("total_output_tokens", 0) or 0
+    elif field == "cost" and row.get("_cost") is not None:
+        actual = row["_cost"]
     elif field == "cost":
         actual = calc_cost(
             row.get("model", "default"),
@@ -312,11 +314,14 @@ def execute_query(query_str: str, db_path: Path = DB_PATH,
         rows = conn.execute(
             f"{base_select} ORDER BY last_timestamp DESC"
         ).fetchall()
+    from costs import session_cost_map
+    session_costs = session_cost_map(conn)
     conn.close()
 
     results = []
     for row in rows:
         row_dict = dict(row)
+        row_dict["_cost"] = session_costs.get(row_dict["session_id"])
         match = _evaluate_with_connectors(row_dict, tokens)
 
         if match:
@@ -325,7 +330,8 @@ def execute_query(query_str: str, db_path: Path = DB_PATH,
                 (row_dict.get("total_input_tokens", 0) or 0) +
                 (row_dict.get("total_output_tokens", 0) or 0)
             )
-            row_dict["est_cost"] = calc_cost(
+            cost = row_dict.pop("_cost", None)
+            row_dict["est_cost"] = cost if cost is not None else calc_cost(
                 row_dict.get("model", "default"),
                 row_dict.get("total_input_tokens", 0) or 0,
                 row_dict.get("total_output_tokens", 0) or 0,

@@ -110,7 +110,7 @@ def tool_get_usage_today(_args: dict) -> str:
     rows = conn.execute("""
         SELECT COALESCE(model,'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
         FROM turns WHERE date(timestamp, 'localtime')=?
         GROUP BY model ORDER BY inp+out DESC
@@ -125,7 +125,7 @@ def tool_get_usage_today(_args: dict) -> str:
     total_inp = total_out = 0
     for r in rows:
         cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0,
-                         r["cr"] or 0, r["cc"] or 0)
+                         r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
         total_cost += cost
         total_inp += r["inp"] or 0
         total_out += r["out"] or 0
@@ -157,20 +157,18 @@ def tool_get_usage_stats(_args: dict) -> str:
         FROM sessions
     """).fetchone()
 
+    # Price turn by turn so sessions that mix models are split correctly.
     by_model = conn.execute("""
         SELECT COALESCE(model,'unknown') as model,
-               SUM(total_input_tokens) as inp, SUM(total_output_tokens) as out,
-               SUM(total_cache_read) as cr, SUM(total_cache_creation) as cc,
-               COUNT(*) as sessions
-        FROM sessions GROUP BY model ORDER BY inp+out DESC
+               SUM(input_tokens) as inp, SUM(output_tokens) as out,
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+               SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
+               COUNT(DISTINCT session_id) as sessions
+        FROM turns GROUP BY model ORDER BY inp+out DESC
     """).fetchall()
+    from costs import session_cost_map
+    total_cost = sum(session_cost_map(conn).values())
     conn.close()
-
-    total_cost = sum(
-        calc_cost(r["model"], r["inp"] or 0, r["out"] or 0,
-                  r["cr"] or 0, r["cc"] or 0)
-        for r in by_model
-    )
 
     lines = [
         "Claude Usage — All-Time Statistics",
@@ -187,7 +185,7 @@ def tool_get_usage_stats(_args: dict) -> str:
     ]
     for r in by_model:
         cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0,
-                         r["cr"] or 0, r["cc"] or 0)
+                         r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
         lines.append(f"    {r['model']:<34} sessions={r['sessions']:<4}  cost=${cost:.4f}")
     return "\n".join(lines)
 
@@ -200,11 +198,12 @@ def tool_get_cost_forecast(_args: dict) -> str:
     today = date.today().isoformat()
     now = datetime.now()
 
-    today_row = conn.execute("""
-        SELECT SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-        FROM turns WHERE date(timestamp, 'localtime')=?
-    """, (today,)).fetchone()
+    today_rows = conn.execute("""
+        SELECT model, SUM(input_tokens) as inp, SUM(output_tokens) as out,
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+               SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
+        FROM turns WHERE date(timestamp, 'localtime')=? GROUP BY model
+    """, (today,)).fetchall()
 
     cut2h = (datetime.utcnow() - timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%S')
     burn_row = conn.execute(
@@ -213,10 +212,10 @@ def tool_get_cost_forecast(_args: dict) -> str:
     ).fetchone()
     conn.close()
 
-    inp = today_row["inp"] or 0
-    out = today_row["out"] or 0
-    today_cost = calc_cost("default", inp, out,
-                           today_row["cr"] or 0, today_row["cc"] or 0)
+    from config import sum_cost
+    inp = sum(r["inp"] or 0 for r in today_rows)
+    out = sum(r["out"] or 0 for r in today_rows)
+    today_cost = sum_cost(today_rows)
     today_tokens = inp + out
     burn_pm = (burn_row["t"] or 0) / 120
     cpt = today_cost / max(today_tokens, 1)
@@ -255,15 +254,13 @@ def tool_get_recent_sessions(args: dict) -> str:
                total_cache_read, total_cache_creation, turn_count
         FROM sessions ORDER BY last_timestamp DESC LIMIT ?
     """, (n,)).fetchall()
+    from costs import session_cost_map
+    session_costs = session_cost_map(conn)
     conn.close()
 
     lines = [f"Claude Usage — Last {n} Sessions", ""]
     for r in rows:
-        cost = calc_cost(r["model"] or "default",
-                         r["total_input_tokens"] or 0,
-                         r["total_output_tokens"] or 0,
-                         r["total_cache_read"] or 0,
-                         r["total_cache_creation"] or 0)
+        cost = session_costs.get(r["session_id"], 0.0)
         ts = to_local(r["last_timestamp"])
         lines.append(
             f"  {r['session_id'][:8]}  {(r['project_name'] or 'unknown'):<30}  "
@@ -278,20 +275,13 @@ def tool_get_top_projects(args: dict) -> str:
     if not conn:
         return "No database found. Run: claude-usage scan"
 
-    rows = conn.execute("""
-        SELECT project_name,
-               SUM(total_input_tokens) as inp, SUM(total_output_tokens) as out,
-               SUM(total_cache_read) as cr, SUM(total_cache_creation) as cc,
-               COUNT(*) as sessions, SUM(turn_count) as turns
-        FROM sessions GROUP BY project_name
-        ORDER BY inp+out DESC LIMIT ?
-    """, (n,)).fetchall()
+    from costs import group_sessions
+    rows = group_sessions(conn, "project_name", label="project_name")[:n]
     conn.close()
 
     lines = [f"Claude Usage — Top {n} Projects by Tokens", ""]
     for i, r in enumerate(rows, 1):
-        cost = calc_cost("default", r["inp"] or 0, r["out"] or 0,
-                         r["cr"] or 0, r["cc"] or 0)
+        cost = r["cost"]
         lines.append(
             f"  {i:>2}. {(r['project_name'] or 'unknown'):<40}  "
             f"sessions={r['sessions']:<4}  turns={_fmt(r['turns'] or 0):<8}  "
@@ -305,17 +295,13 @@ def tool_get_circuit_breaker(_args: dict) -> str:
         from circuit_breaker import get_status
         s = get_status(DB_PATH)
         lines = ["Claude Usage — Circuit Breaker Status", ""]
-        cb = s.get("breaker", {})
-        lines.append(f"  Tripped:   {'YES ⚠️' if cb.get('tripped') else 'No'}")
-        lines.append(f"  Message:   {cb.get('message', 'OK')}")
-        alerts = s.get("budget_alerts", [])
-        if alerts:
-            lines.append("")
-            lines.append("  Budget Alerts:")
-            for a in alerts:
-                lines.append(f"    [{a.get('severity','?').upper()}] {a.get('message','')}")
+        lines.append(f"  Automatic checks: {'on' if s.get('enabled') else 'off'}")
+        lines.append(f"  Today's cost:     ${s.get('today_cost', 0):.4f}")
+        if s.get("has_limit"):
+            lines.append(f"  Daily limit:      ${s.get('limit', 0):.2f}  ({s.get('pct_used', 0):.1f}% used)")
         else:
-            lines.append("  Budget Alerts: none")
+            lines.append("  Daily limit:      not set (CLAUDE_USAGE_DAILY_LIMIT_USD)")
+        lines.append(f"  Tripped:          {'YES' if s.get('tripped') else 'No'}")
         return "\n".join(lines)
     except Exception as e:
         return f"Could not read circuit breaker status: {e}"

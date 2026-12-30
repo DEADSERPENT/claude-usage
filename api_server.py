@@ -247,10 +247,14 @@ class APIHandler(BaseHTTPRequestHandler):
             SELECT COALESCE(model, 'unknown') as model,
                    SUM(input_tokens) as inp, SUM(output_tokens) as out,
                    SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+                   SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                    COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
             FROM turns WHERE date(timestamp, 'localtime') = ?
             GROUP BY model ORDER BY inp + out DESC
         """, (today_str,)).fetchall()
+        distinct_sessions = conn.execute(
+            "SELECT COUNT(DISTINCT session_id) AS n FROM turns "
+            "WHERE date(timestamp, 'localtime') = ?", (today_str,)).fetchone()["n"]
         conn.close()
 
         models = []
@@ -259,7 +263,7 @@ class APIHandler(BaseHTTPRequestHandler):
         for r in rows:
             inp, out = r["inp"] or 0, r["out"] or 0
             cr, cc = r["cr"] or 0, r["cc"] or 0
-            cost = calc_cost(r["model"], inp, out, cr, cc)
+            cost = calc_cost(r["model"], inp, out, cr, cc, r["cc1h"] or 0)
             models.append({
                 "model": r["model"], "input": inp, "output": out,
                 "cache_read": cr, "cache_creation": cc,
@@ -271,6 +275,7 @@ class APIHandler(BaseHTTPRequestHandler):
             totals["turns"] += r["turns"]; totals["sessions"] += r["sessions"]
             totals["cost"] += cost
 
+        totals["sessions"] = distinct_sessions  # a session can use several models
         totals["cost"] = round(totals["cost"], 6)
         self._send_json({"date": today_str, "models": models, "totals": totals})
 
@@ -286,10 +291,9 @@ class APIHandler(BaseHTTPRequestHandler):
                    MIN(first_timestamp) as first, MAX(last_timestamp) as last
             FROM sessions
         """).fetchone()
+        from costs import session_cost_map
+        total_cost = sum(session_cost_map(conn).values())
         conn.close()
-
-        total_cost = calc_cost("default", row["inp"] or 0, row["out"] or 0,
-                               row["cr"] or 0, row["cc"] or 0)
         self._send_json({
             "input_tokens": row["inp"] or 0, "output_tokens": row["out"] or 0,
             "cache_read": row["cr"] or 0, "cache_creation": row["cc"] or 0,
@@ -309,17 +313,28 @@ class APIHandler(BaseHTTPRequestHandler):
         rows = conn.execute("""
             SELECT date(timestamp, 'localtime') as day,
                    SUM(input_tokens) as inp, SUM(output_tokens) as out,
-                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                    COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
             FROM turns WHERE date(timestamp, 'localtime') >= ?
             GROUP BY day ORDER BY day
         """, (cutoff,)).fetchall()
+        cost_rows = conn.execute("""
+            SELECT date(timestamp, 'localtime') as day, model,
+                   SUM(input_tokens) as inp, SUM(output_tokens) as out,
+                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+                   SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
+            FROM turns WHERE date(timestamp, 'localtime') >= ?
+            GROUP BY day, model
+        """, (cutoff,)).fetchall()
         conn.close()
+        from config import row_cost
+        day_cost = {}
+        for cr_ in cost_rows:
+            day_cost[cr_["day"]] = day_cost.get(cr_["day"], 0.0) + row_cost(cr_)
 
         daily = []
         for r in rows:
-            cost = calc_cost("default", r["inp"] or 0, r["out"] or 0,
-                             r["cr"] or 0, r["cc"] or 0)
+            cost = day_cost.get(r["day"], 0.0)
             daily.append({
                 "day": r["day"], "input": r["inp"] or 0, "output": r["out"] or 0,
                 "cache_read": r["cr"] or 0, "cache_creation": r["cc"] or 0,
@@ -359,19 +374,19 @@ class APIHandler(BaseHTTPRequestHandler):
         if user:
             query += " AND user_id = ?"
             params.append(user)
+        count_query = "SELECT COUNT(*) as cnt FROM sessions WHERE 1=1" + query.split("WHERE 1=1", 1)[1]
+        total = conn.execute(count_query, params).fetchone()["cnt"]  # same filters
         query += " ORDER BY last_timestamp DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
 
         rows = conn.execute(query, params).fetchall()
-        total = conn.execute("SELECT COUNT(*) as cnt FROM sessions").fetchone()["cnt"]
+        from costs import session_cost_map
+        session_costs = session_cost_map(conn)
         conn.close()
 
         sessions = []
         for r in rows:
-            cost = calc_cost(r["model"], r["total_input_tokens"] or 0,
-                             r["total_output_tokens"] or 0,
-                             r["total_cache_read"] or 0,
-                             r["total_cache_creation"] or 0)
+            cost = session_costs.get(r["session_id"], 0.0)
             sessions.append({
                 "session_id": r["session_id"],
                 "project": r["project_name"],
@@ -443,7 +458,7 @@ class APIHandler(BaseHTTPRequestHandler):
         rows = conn.execute("""
             SELECT COALESCE(model, 'unknown') as model,
                    SUM(input_tokens) as inp, SUM(output_tokens) as out,
-                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                    COUNT(*) as turns
             FROM turns WHERE date(timestamp, 'localtime') >= ?
             GROUP BY model ORDER BY inp + out DESC
@@ -454,7 +469,7 @@ class APIHandler(BaseHTTPRequestHandler):
         by_model = []
         for r in rows:
             cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0,
-                             r["cr"] or 0, r["cc"] or 0)
+                             r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
             total_cost += cost
             by_model.append({
                 "model": r["model"], "cost": round(cost, 6), "turns": r["turns"],
@@ -474,11 +489,12 @@ class APIHandler(BaseHTTPRequestHandler):
         today_str = date.today().isoformat()
         now = datetime.now()
 
-        today_row = conn.execute("""
-            SELECT SUM(input_tokens) as inp, SUM(output_tokens) as out,
-                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-            FROM turns WHERE date(timestamp, 'localtime') = ?
-        """, (today_str,)).fetchone()
+        today_rows = conn.execute("""
+            SELECT model, SUM(input_tokens) as inp, SUM(output_tokens) as out,
+                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+                   SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
+            FROM turns WHERE date(timestamp, 'localtime') = ? GROUP BY model
+        """, (today_str,)).fetchall()
 
         # 2h burn rate
         cut2h = (datetime.utcnow() - timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%S')
@@ -488,11 +504,10 @@ class APIHandler(BaseHTTPRequestHandler):
         ).fetchone()
         conn.close()
 
-        inp = today_row["inp"] or 0
-        out = today_row["out"] or 0
-        cr = today_row["cr"] or 0
-        cc = today_row["cc"] or 0
-        today_cost = calc_cost("default", inp, out, cr, cc)
+        from config import sum_cost
+        inp = sum(r["inp"] or 0 for r in today_rows)
+        out = sum(r["out"] or 0 for r in today_rows)
+        today_cost = sum_cost(today_rows)
         today_tokens = inp + out
 
         burn_tokens = (burn_row["t"] or 0) / 120  # per minute
@@ -519,7 +534,7 @@ class APIHandler(BaseHTTPRequestHandler):
         rows = conn.execute("""
             SELECT COALESCE(model, 'unknown') as model,
                    SUM(input_tokens) as inp, SUM(output_tokens) as out,
-                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                    COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
             FROM turns GROUP BY model ORDER BY inp + out DESC
         """).fetchall()
@@ -528,7 +543,7 @@ class APIHandler(BaseHTTPRequestHandler):
         models = []
         for r in rows:
             cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0,
-                             r["cr"] or 0, r["cc"] or 0)
+                             r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
             models.append({
                 "model": r["model"], "input": r["inp"] or 0, "output": r["out"] or 0,
                 "cache_read": r["cr"] or 0, "cache_creation": r["cc"] or 0,
@@ -542,20 +557,13 @@ class APIHandler(BaseHTTPRequestHandler):
         if not conn:
             return self._send_error("Database not found", 404)
 
-        rows = conn.execute("""
-            SELECT project_name,
-                   SUM(total_input_tokens) as inp, SUM(total_output_tokens) as out,
-                   SUM(total_cache_read) as cr, SUM(total_cache_creation) as cc,
-                   SUM(turn_count) as turns, COUNT(*) as sessions
-            FROM sessions GROUP BY project_name
-            ORDER BY inp + out DESC
-        """).fetchall()
+        from costs import group_sessions
+        rows = group_sessions(conn, "project_name", label="project_name")
         conn.close()
 
         projects = []
         for r in rows:
-            cost = calc_cost("default", r["inp"] or 0, r["out"] or 0,
-                             r["cr"] or 0, r["cc"] or 0)
+            cost = r["cost"]
             projects.append({
                 "project": r["project_name"], "input": r["inp"] or 0,
                 "output": r["out"] or 0, "turns": r["turns"],
@@ -571,25 +579,15 @@ class APIHandler(BaseHTTPRequestHandler):
         days = int(self._param("days", "30"))
         cutoff = (date.today() - timedelta(days=days)).isoformat()
 
-        rows = conn.execute("""
-            SELECT COALESCE(s.git_branch, '(none)') as branch,
-                   SUM(s.total_input_tokens) as inp,
-                   SUM(s.total_output_tokens) as out,
-                   SUM(s.total_cache_read) as cr,
-                   SUM(s.total_cache_creation) as cc,
-                   SUM(s.turn_count) as turns,
-                   COUNT(*) as sessions
-            FROM sessions s
-            WHERE date(s.last_timestamp, 'localtime') >= ?
-            GROUP BY branch
-            ORDER BY inp + out DESC
-        """, (cutoff,)).fetchall()
+        from costs import group_sessions
+        rows = group_sessions(conn, "COALESCE(NULLIF(git_branch, ''), '(none)')",
+                              "WHERE date(last_timestamp, 'localtime') >= ?", (cutoff,),
+                              label="branch")
         conn.close()
 
         branches = []
         for r in rows:
-            cost = calc_cost("default", r["inp"] or 0, r["out"] or 0,
-                             r["cr"] or 0, r["cc"] or 0)
+            cost = r["cost"]
             branches.append({
                 "branch": r["branch"], "input": r["inp"] or 0,
                 "output": r["out"] or 0, "cache_read": r["cr"] or 0,
@@ -715,11 +713,12 @@ class APIHandler(BaseHTTPRequestHandler):
             WHERE t.tag_name = ?
             ORDER BY s.last_timestamp DESC
         """, (tag_name,)).fetchall()
+        from costs import session_cost_map
+        session_costs = session_cost_map(conn)
         conn.close()
         sessions = []
         for r in rows:
-            cost = calc_cost(r["model"], r["total_input_tokens"] or 0,
-                           r["total_output_tokens"] or 0, 0, 0)
+            cost = session_costs.get(r["session_id"], 0.0)
             d = dict(r)
             d["cost"] = round(cost, 6)
             sessions.append(d)
@@ -884,7 +883,7 @@ class APIHandler(BaseHTTPRequestHandler):
         rows = conn.execute("""
             SELECT COALESCE(model, 'unknown') as model,
                    SUM(input_tokens) as inp, SUM(output_tokens) as out,
-                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
+                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
             FROM turns WHERE date(timestamp, 'localtime') >= ?
             GROUP BY model
         """, (cutoff,)).fetchall()
@@ -894,8 +893,8 @@ class APIHandler(BaseHTTPRequestHandler):
         simulated_total = 0
         by_model = []
         for r in rows:
-            actual = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
-            simulated = calc_cost_with_pricing(custom_pricing, r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
+            actual = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
+            simulated = calc_cost_with_pricing(custom_pricing, r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
             actual_total += actual
             simulated_total += simulated
             by_model.append({

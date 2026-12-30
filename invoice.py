@@ -50,6 +50,8 @@ def generate_invoice(db_path: Path = DB_PATH, project: str = None,
     query += " ORDER BY s.last_timestamp DESC"
 
     rows = conn.execute(query, params).fetchall()
+    from costs import session_cost_map
+    session_costs = session_cost_map(conn)
     conn.close()
 
     if not rows:
@@ -62,10 +64,7 @@ def generate_invoice(db_path: Path = DB_PATH, project: str = None,
     models_used = set()
 
     for r in rows:
-        cost = calc_cost(r["model"], r["total_input_tokens"] or 0,
-                        r["total_output_tokens"] or 0,
-                        r["total_cache_read"] or 0,
-                        r["total_cache_creation"] or 0)
+        cost = session_costs.get(r["session_id"], 0.0)
         total_cost += cost
         total_input += r["total_input_tokens"] or 0
         total_output += r["total_output_tokens"] or 0
