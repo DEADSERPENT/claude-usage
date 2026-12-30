@@ -180,6 +180,25 @@ def init_db(conn):
     if not _column_exists(conn, "turns", "user_id"):
         conn.execute("ALTER TABLE turns ADD COLUMN user_id TEXT DEFAULT 'default'")
 
+    # Claude Code writes one JSONL line per content block (thinking, text,
+    # tool_use ...) and copies the same usage object onto every one of them,
+    # and resumed sessions copy earlier messages into a new file.  message_id
+    # lets us store each API response once.
+    if not _column_exists(conn, "turns", "message_id"):
+        conn.execute("ALTER TABLE turns ADD COLUMN message_id TEXT")
+    if not _column_exists(conn, "turns", "request_id"):
+        conn.execute("ALTER TABLE turns ADD COLUMN request_id TEXT")
+    if not _column_exists(conn, "turns", "cache_creation_1h_tokens"):
+        conn.execute("ALTER TABLE turns ADD COLUMN cache_creation_1h_tokens INTEGER DEFAULT 0")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_message "
+        "ON turns(message_id) WHERE message_id IS NOT NULL"
+    )
+    # Cost of turns already rolled up, priced at their own models when they
+    # were removed, so session costs stay right after retention runs.
+    if not _column_exists(conn, "sessions", "rolled_up_cost_usd"):
+        conn.execute("ALTER TABLE sessions ADD COLUMN rolled_up_cost_usd REAL DEFAULT 0")
+
     # Users table for multi-user management
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS users (
@@ -263,11 +282,12 @@ def rollup_old_data(db_path=DB_PATH, retention_days: int = 90):
     from config import calc_cost
 
     conn = get_db(db_path)
+    init_db(conn)
     cutoff = (datetime.now() - timedelta(days=retention_days)).strftime("%Y-%m-%d")
 
     # Aggregate old turns into daily_rollups
     rows = conn.execute("""
-        SELECT substr(timestamp, 1, 10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                COALESCE(model, 'unknown') as model,
                COALESCE(
                    (SELECT project_name FROM sessions WHERE session_id = t.session_id),
@@ -280,7 +300,7 @@ def rollup_old_data(db_path=DB_PATH, retention_days: int = 90):
                COUNT(*) as turn_count,
                COUNT(DISTINCT session_id) as session_count
         FROM turns t
-        WHERE substr(timestamp, 1, 10) < ?
+        WHERE date(timestamp, 'localtime') < ?
         GROUP BY day, model, project_name
     """, (cutoff,)).fetchall()
 
@@ -296,15 +316,30 @@ def rollup_old_data(db_path=DB_PATH, retention_days: int = 90):
               r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0,
               r["turn_count"], r["session_count"], round(cost, 6)))
 
+    # Remember what the removed turns cost, per session and at their own
+    # models, before the detail is gone.
+    for r in conn.execute("""
+        SELECT session_id, model,
+               SUM(input_tokens) AS inp, SUM(output_tokens) AS out,
+               SUM(cache_read_tokens) AS cr, SUM(cache_creation_tokens) AS cc,
+               SUM(COALESCE(cache_creation_1h_tokens, 0)) AS cc1h
+        FROM turns WHERE date(timestamp, 'localtime') < ?
+        GROUP BY session_id, model
+    """, (cutoff,)).fetchall():
+        conn.execute(
+            "UPDATE sessions SET rolled_up_cost_usd = COALESCE(rolled_up_cost_usd, 0) + ? "
+            "WHERE session_id = ?",
+            (calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0,
+                       r["cc"] or 0, r["cc1h"] or 0), r["session_id"]))
+
     # Delete old turns
     deleted = conn.execute(
-        "DELETE FROM turns WHERE substr(timestamp, 1, 10) < ?", (cutoff,)
+        "DELETE FROM turns WHERE date(timestamp, 'localtime') < ?", (cutoff,)
     ).rowcount
 
-    if deleted > 0:
-        conn.execute("VACUUM")
-
     conn.commit()
+    if deleted > 0:
+        conn.execute("VACUUM")   # must run outside a transaction
     conn.close()
 
     return {"rolled_up_days": len(rows), "deleted_turns": deleted, "cutoff": cutoff}
@@ -321,20 +356,107 @@ def project_name_from_cwd(cwd):
     return parts[-1] if parts else "unknown"
 
 
-def parse_jsonl_file(filepath):
-    """Parse a JSONL file and yield (session_data, turns) tuples."""
+_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens",
+                 "cache_creation_tokens", "cache_creation_1h_tokens")
+
+
+def turn_from_record(record):
+    """Turn one assistant JSONL record into a turn dict, or None if it has no usage."""
+    if record.get("type") != "assistant":
+        return None
+    session_id = record.get("sessionId")
+    if not session_id:
+        return None
+    msg = record.get("message") or {}
+    if not isinstance(msg, dict):
+        return None
+    usage = msg.get("usage") or {}
+
+    input_tokens = usage.get("input_tokens", 0) or 0
+    output_tokens = usage.get("output_tokens", 0) or 0
+    cache_read = usage.get("cache_read_input_tokens", 0) or 0
+    cache_creation = usage.get("cache_creation_input_tokens", 0) or 0
+    breakdown = usage.get("cache_creation") or {}
+    cache_1h = (breakdown.get("ephemeral_1h_input_tokens", 0) or 0) if isinstance(breakdown, dict) else 0
+
+    if input_tokens + output_tokens + cache_read + cache_creation == 0:
+        return None
+
+    tool_name = None
+    content = msg.get("content") or []
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "tool_use":
+                tool_name = item.get("name")
+                break
+
+    return {
+        "session_id": session_id,
+        "message_id": msg.get("id") or None,
+        "request_id": record.get("requestId") or None,
+        "timestamp": record.get("timestamp", ""),
+        "model": msg.get("model", ""),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_tokens": cache_read,
+        "cache_creation_tokens": cache_creation,
+        "cache_creation_1h_tokens": min(cache_1h, cache_creation),
+        "tool_name": tool_name,
+        "cwd": record.get("cwd", ""),
+    }
+
+
+def _merge_turn(into, other):
+    """Merge a duplicate record of the same API response into *into*.
+
+    Usage is copied onto every content block, but streamed records can carry a
+    partial output count, so the largest value of each counter is kept.
+    """
+    for f in _TOKEN_FIELDS:
+        into[f] = max(into.get(f, 0) or 0, other.get(f, 0) or 0)
+    if other.get("timestamp") and (not into.get("timestamp") or other["timestamp"] < into["timestamp"]):
+        into["timestamp"] = other["timestamp"]
+    into["tool_name"] = into.get("tool_name") or other.get("tool_name")
+    into["model"] = into.get("model") or other.get("model")
+    into["request_id"] = into.get("request_id") or other.get("request_id")
+
+
+def dedupe_turns(turns):
+    """Collapse records that belong to the same API response (same message id)."""
+    out, by_id = [], {}
+    for t in turns:
+        mid = t.get("message_id")
+        if not mid:
+            out.append(t)
+            continue
+        if mid in by_id:
+            _merge_turn(by_id[mid], t)
+        else:
+            by_id[mid] = dict(t)
+            out.append(by_id[mid])
+    return out
+
+
+def parse_jsonl_file(filepath, start_line=0):
+    """Parse a JSONL file and return (session_metas, turns).
+
+    Lines before *start_line* are still read for session metadata but produce
+    no turns (used for incremental scans).
+    """
     turns = []
     session_meta = {}  # session_id -> dict
 
     try:
         with open(filepath, encoding="utf-8", errors="replace") as f:
-            for line in f:
+            for line_no, line in enumerate(f):
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     record = json.loads(line)
                 except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict):
                     continue
 
                 rtype = record.get("type")
@@ -367,47 +489,21 @@ def parse_jsonl_file(filepath):
                         meta["last_timestamp"] = timestamp
                     if git_branch and not meta["git_branch"]:
                         meta["git_branch"] = git_branch
+                    if cwd and meta["project_name"] == "unknown":
+                        meta["project_name"] = project_name_from_cwd(cwd)
 
-                if rtype == "assistant":
-                    msg = record.get("message", {})
-                    usage = msg.get("usage", {})
-                    model = msg.get("model", "")
-
-                    input_tokens = usage.get("input_tokens", 0) or 0
-                    output_tokens = usage.get("output_tokens", 0) or 0
-                    cache_read = usage.get("cache_read_input_tokens", 0) or 0
-                    cache_creation = usage.get("cache_creation_input_tokens", 0) or 0
-
-                    # Only record turns that have actual token usage
-                    if input_tokens + output_tokens + cache_read + cache_creation == 0:
-                        continue
-
-                    # Extract tool name from content if present
-                    tool_name = None
-                    for item in msg.get("content", []):
-                        if isinstance(item, dict) and item.get("type") == "tool_use":
-                            tool_name = item.get("name")
-                            break
-
-                    if model:
-                        session_meta[session_id]["model"] = model
-
-                    turns.append({
-                        "session_id": session_id,
-                        "timestamp": timestamp,
-                        "model": model,
-                        "input_tokens": input_tokens,
-                        "output_tokens": output_tokens,
-                        "cache_read_tokens": cache_read,
-                        "cache_creation_tokens": cache_creation,
-                        "tool_name": tool_name,
-                        "cwd": cwd,
-                    })
+                turn = turn_from_record(record)
+                if turn is None:
+                    continue
+                if turn["model"]:
+                    session_meta[session_id]["model"] = turn["model"]
+                if line_no >= start_line:
+                    turns.append(turn)
 
     except Exception as e:
         print(f"  Warning: error reading {filepath}: {e}")
 
-    return list(session_meta.values()), turns
+    return list(session_meta.values()), dedupe_turns(turns)
 
 
 def aggregate_sessions(session_metas, turns):
@@ -470,7 +566,8 @@ def upsert_sessions(conn, sessions, user_id=None):
             # Update: add new tokens on top of existing (since we only insert new turns)
             conn.execute("""
                 UPDATE sessions SET
-                    last_timestamp = MAX(last_timestamp, ?),
+                    first_timestamp = MIN(COALESCE(first_timestamp, ?), ?),
+                    last_timestamp = MAX(COALESCE(last_timestamp, ?), ?),
                     total_input_tokens = total_input_tokens + ?,
                     total_output_tokens = total_output_tokens + ?,
                     total_cache_read = total_cache_read + ?,
@@ -479,7 +576,8 @@ def upsert_sessions(conn, sessions, user_id=None):
                     model = COALESCE(?, model)
                 WHERE session_id = ?
             """, (
-                s["last_timestamp"],
+                s["first_timestamp"], s["first_timestamp"],
+                s["last_timestamp"], s["last_timestamp"],
                 s["total_input_tokens"], s["total_output_tokens"],
                 s["total_cache_read"], s["total_cache_creation"],
                 s["turn_count"], s["model"],
@@ -488,19 +586,197 @@ def upsert_sessions(conn, sessions, user_id=None):
 
 
 def insert_turns(conn, turns, user_id=None):
+    """Insert turns; a record whose message id is already stored is merged, not added."""
     uid = user_id or ACTIVE_USER
     conn.executemany("""
         INSERT INTO turns
             (session_id, timestamp, model, input_tokens, output_tokens,
-             cache_read_tokens, cache_creation_tokens, tool_name, cwd, user_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens,
+             tool_name, cwd, user_id, message_id, request_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(message_id) WHERE message_id IS NOT NULL DO UPDATE SET
+            input_tokens          = MAX(input_tokens, excluded.input_tokens),
+            output_tokens         = MAX(output_tokens, excluded.output_tokens),
+            cache_read_tokens     = MAX(cache_read_tokens, excluded.cache_read_tokens),
+            cache_creation_tokens = MAX(cache_creation_tokens, excluded.cache_creation_tokens),
+            cache_creation_1h_tokens = MAX(COALESCE(cache_creation_1h_tokens, 0),
+                                           excluded.cache_creation_1h_tokens),
+            timestamp  = MIN(timestamp, excluded.timestamp),
+            tool_name  = COALESCE(tool_name, excluded.tool_name),
+            request_id = COALESCE(request_id, excluded.request_id)
     """, [
         (t["session_id"], t["timestamp"], t["model"],
          t["input_tokens"], t["output_tokens"],
          t["cache_read_tokens"], t["cache_creation_tokens"],
-         t["tool_name"], t["cwd"], uid)
+         t.get("cache_creation_1h_tokens", 0) or 0,
+         t["tool_name"], t["cwd"], uid,
+         t.get("message_id"), t.get("request_id"))
         for t in turns
     ])
+
+
+def _turn_totals(conn, session_ids):
+    """Current per-session token sums from the turns table."""
+    totals = {}
+    ids = list(session_ids)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        ph = ",".join("?" for _ in chunk)
+        for r in conn.execute(f"""
+            SELECT session_id,
+                   COALESCE(SUM(input_tokens), 0)          AS inp,
+                   COALESCE(SUM(output_tokens), 0)         AS out,
+                   COALESCE(SUM(cache_read_tokens), 0)     AS cr,
+                   COALESCE(SUM(cache_creation_tokens), 0) AS cc,
+                   COUNT(*)                                AS n
+            FROM turns WHERE session_id IN ({ph}) GROUP BY session_id
+        """, chunk):
+            totals[r["session_id"]] = (r["inp"], r["out"], r["cr"], r["cc"], r["n"])
+    return totals
+
+
+def store_turns(conn, session_metas, turns, user_id=None):
+    """Store parsed turns and bring session totals in line with what was stored.
+
+    Session totals are adjusted by the change in the turns table rather than
+    by the raw parsed numbers, so duplicate records never inflate them.  Turns
+    already rolled up by retention stay counted in the session row.
+    """
+    ids = {m["session_id"] for m in session_metas} | {t["session_id"] for t in turns}
+    before = _turn_totals(conn, ids)
+    insert_turns(conn, turns, user_id=user_id)
+    after = _turn_totals(conn, ids)
+
+    last_model = {}
+    for t in sorted(turns, key=lambda t: t.get("timestamp") or ""):
+        if t.get("model"):
+            last_model[t["session_id"]] = t["model"]
+
+    zero = (0, 0, 0, 0, 0)
+    sessions = []
+    for meta in session_metas:
+        sid = meta["session_id"]
+        b, a = before.get(sid, zero), after.get(sid, zero)
+        d = [a[i] - b[i] for i in range(5)]
+        sessions.append({
+            **meta,
+            "total_input_tokens": d[0],
+            "total_output_tokens": d[1],
+            "total_cache_read": d[2],
+            "total_cache_creation": d[3],
+            "turn_count": d[4],
+            "model": last_model.get(sid) or meta.get("model"),
+        })
+    upsert_sessions(conn, sessions, user_id=user_id)
+    return sessions
+
+
+_BACKFILL_VERSION = 6
+_BACKFILL_NAME = "dedupe_legacy_turns_by_message_id"
+
+
+def backfill_message_ids(conn, jsonl_files, verbose=False):
+    """One-off repair for databases written before turns were de-duplicated.
+
+    Older versions stored every JSONL line as its own turn, so one API response
+    with thinking + text + tool_use blocks was counted three times.  For every
+    transcript still on disk this matches the stored rows to their records
+    (same session and timestamp), tags them with the message id, merges the
+    duplicates and corrects the session totals.  Rows whose transcript has
+    already been deleted cannot be matched and are left unchanged.
+    """
+    if conn.execute("SELECT 1 FROM applied_migrations WHERE version = ?",
+                    (_BACKFILL_VERSION,)).fetchone():
+        return {"merged": 0}
+    legacy = conn.execute(
+        "SELECT COUNT(*) AS c FROM turns WHERE message_id IS NULL"
+    ).fetchone()["c"]
+
+    merged = 0
+    touched = set()
+    if legacy:
+        all_ids = [r["session_id"] for r in conn.execute(
+            "SELECT DISTINCT session_id FROM turns WHERE message_id IS NULL")]
+        before = _turn_totals(conn, all_ids)
+        for filepath in jsonl_files:
+            try:
+                f = open(filepath, encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            with f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    t = turn_from_record(record)
+                    if not t or not t["message_id"]:
+                        continue
+                    row = conn.execute(
+                        "SELECT id FROM turns WHERE session_id = ? AND timestamp = ? "
+                        "AND message_id IS NULL ORDER BY id LIMIT 1",
+                        (t["session_id"], t["timestamp"]),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    touched.add(t["session_id"])
+                    keep = conn.execute("SELECT id FROM turns WHERE message_id = ?",
+                                        (t["message_id"],)).fetchone()
+                    if keep is None:
+                        conn.execute(
+                            "UPDATE turns SET message_id = ?, request_id = ?, "
+                            "cache_creation_1h_tokens = ? WHERE id = ?",
+                            (t["message_id"], t["request_id"],
+                             t["cache_creation_1h_tokens"], row["id"]))
+                    else:
+                        d = conn.execute(
+                            "SELECT input_tokens, output_tokens, cache_read_tokens, "
+                            "cache_creation_tokens, timestamp, tool_name FROM turns WHERE id = ?",
+                            (row["id"],)).fetchone()
+                        conn.execute("""
+                            UPDATE turns SET
+                                input_tokens = MAX(input_tokens, ?),
+                                output_tokens = MAX(output_tokens, ?),
+                                cache_read_tokens = MAX(cache_read_tokens, ?),
+                                cache_creation_tokens = MAX(cache_creation_tokens, ?),
+                                timestamp = MIN(timestamp, ?),
+                                tool_name = COALESCE(tool_name, ?)
+                            WHERE id = ?
+                        """, (d["input_tokens"], d["output_tokens"], d["cache_read_tokens"],
+                              d["cache_creation_tokens"], d["timestamp"], d["tool_name"],
+                              keep["id"]))
+                        conn.execute("DELETE FROM turns WHERE id = ?", (row["id"],))
+                        merged += 1
+
+        # Lower each repaired session's totals by what its turns lost, so
+        # anything already rolled up by retention stays counted.
+        if touched:
+            after = _turn_totals(conn, touched)
+            zero = (0, 0, 0, 0, 0)
+            for sid in touched:
+                b, a = before.get(sid, zero), after.get(sid, zero)
+                d = [a[i] - b[i] for i in range(5)]
+                if any(d):
+                    conn.execute("""
+                        UPDATE sessions SET
+                            total_input_tokens   = MAX(0, total_input_tokens + ?),
+                            total_output_tokens  = MAX(0, total_output_tokens + ?),
+                            total_cache_read     = MAX(0, total_cache_read + ?),
+                            total_cache_creation = MAX(0, total_cache_creation + ?),
+                            turn_count           = MAX(0, turn_count + ?)
+                        WHERE session_id = ?
+                    """, (*d, sid))
+    conn.execute("INSERT OR IGNORE INTO applied_migrations (version, name) VALUES (?, ?)",
+                 (_BACKFILL_VERSION, _BACKFILL_NAME))
+    conn.commit()
+    if verbose and merged:
+        print(f"  Removed {merged} duplicate turn records left by older versions.")
+    return {"merged": merged, "sessions": len(touched)}
 
 
 def scan(projects_dir=PROJECTS_DIR, db_path=DB_PATH, verbose=True, user_id=None):
@@ -520,6 +796,8 @@ def _scan(projects_dir=PROJECTS_DIR, db_path=DB_PATH, verbose=True, user_id=None
 
     jsonl_files = glob.glob(str(projects_dir / "**" / "*.jsonl"), recursive=True)
     jsonl_files.sort()
+
+    backfill_message_ids(conn, jsonl_files, verbose=verbose)
 
     new_files = 0
     updated_files = 0
@@ -547,102 +825,29 @@ def _scan(projects_dir=PROJECTS_DIR, db_path=DB_PATH, verbose=True, user_id=None
             status = "NEW" if is_new else "UPD"
             print(f"  [{status}] {os.path.relpath(filepath, projects_dir)}")
 
-        session_metas, turns = parse_jsonl_file(filepath)
+        start_line = 0
+        if not is_new:
+            start_line = row["lines"] or 0
+            current_lines = sum(1 for _ in open(filepath, encoding="utf-8", errors="replace"))
+            if current_lines < start_line:
+                # File was rewritten or truncated: read it all again.  Records
+                # already stored are merged by message id, not added twice.
+                start_line = 0
+            elif current_lines == start_line:
+                conn.execute("UPDATE processed_files SET mtime = ? WHERE path = ?",
+                             (mtime, filepath))
+                conn.commit()
+                skipped_files += 1
+                continue
+
+        session_metas, turns = parse_jsonl_file(filepath, start_line=start_line)
 
         if turns or session_metas:
-            sessions = aggregate_sessions(session_metas, turns)
-
-            # For incremental updates: only insert turns not already in DB
-            if not is_new:
-                old_lines = row["lines"] if row else 0
-                current_lines = sum(1 for _ in open(filepath, encoding="utf-8", errors="replace"))
-
-                if current_lines <= old_lines:
-                    conn.execute("UPDATE processed_files SET mtime = ? WHERE path = ?",
-                                 (mtime, filepath))
-                    conn.commit()
-                    skipped_files += 1
-                    continue
-
-                # Only process the new lines
-                new_turns = []
-                new_metas = {}
-                try:
-                    with open(filepath, encoding="utf-8", errors="replace") as f:
-                        for i, line in enumerate(f):
-                            if i < old_lines:
-                                continue
-                            line = line.strip()
-                            if not line:
-                                continue
-                            try:
-                                record = json.loads(line)
-                            except json.JSONDecodeError:
-                                continue
-
-                            rtype = record.get("type")
-                            if rtype != "assistant":
-                                continue
-
-                            session_id = record.get("sessionId")
-                            if not session_id:
-                                continue
-
-                            msg = record.get("message", {})
-                            usage = msg.get("usage", {})
-                            input_tokens = usage.get("input_tokens", 0) or 0
-                            output_tokens = usage.get("output_tokens", 0) or 0
-                            cache_read = usage.get("cache_read_input_tokens", 0) or 0
-                            cache_creation = usage.get("cache_creation_input_tokens", 0) or 0
-
-                            if input_tokens + output_tokens + cache_read + cache_creation == 0:
-                                continue
-
-                            tool_name = None
-                            for item in msg.get("content", []):
-                                if isinstance(item, dict) and item.get("type") == "tool_use":
-                                    tool_name = item.get("name")
-                                    break
-
-                            new_turns.append({
-                                "session_id": session_id,
-                                "timestamp": record.get("timestamp", ""),
-                                "model": msg.get("model", ""),
-                                "input_tokens": input_tokens,
-                                "output_tokens": output_tokens,
-                                "cache_read_tokens": cache_read,
-                                "cache_creation_tokens": cache_creation,
-                                "tool_name": tool_name,
-                                "cwd": record.get("cwd", ""),
-                            })
-                except Exception as e:
-                    print(f"  Warning: {e}")
-
-                turns = new_turns
-                # Aggregate only sessions that appear in the new turns so that
-                # token deltas are computed correctly.
-                new_session_ids = {t["session_id"] for t in new_turns}
-                relevant_metas = [m for m in session_metas if m["session_id"] in new_session_ids]
-                sessions = aggregate_sessions(relevant_metas, new_turns)
-                # Also upsert sessions from the file that have no new turns so
-                # that metadata (timestamps, branch) stays current.
-                for meta in session_metas:
-                    if meta["session_id"] not in new_session_ids:
-                        sessions.append({**meta,
-                                         "total_input_tokens": 0,
-                                         "total_output_tokens": 0,
-                                         "total_cache_read": 0,
-                                         "total_cache_creation": 0,
-                                         "turn_count": 0,
-                                         "model": meta.get("model")})
-
-                updated_files += 1
-            else:
+            sessions = store_turns(conn, session_metas, turns, user_id=user_id)
+            if is_new:
                 new_files += 1
-
-            upsert_sessions(conn, sessions, user_id=user_id)
-            insert_turns(conn, turns, user_id=user_id)
-
+            else:
+                updated_files += 1
             for s in sessions:
                 total_sessions.add(s["session_id"])
             total_turns += len(turns)

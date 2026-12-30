@@ -25,23 +25,23 @@ def _query_today_by_model(conn, today_str: str) -> list:
     return conn.execute("""
         SELECT COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
-        FROM turns WHERE substr(timestamp, 1, 10) = ?
+        FROM turns WHERE date(timestamp, 'localtime') = ?
         GROUP BY model
     """, (today_str,)).fetchall()
 
 
 def _query_baseline(conn, window_start: str, today_str: str) -> list:
     return conn.execute("""
-        SELECT substr(timestamp, 1, 10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                SUM(input_tokens + output_tokens) as total_tokens,
                COUNT(*) as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) >= ? AND substr(timestamp, 1, 10) < ?
+        WHERE date(timestamp, 'localtime') >= ? AND date(timestamp, 'localtime') < ?
         GROUP BY day, model ORDER BY day
     """, (window_start, today_str)).fetchall()
 
@@ -55,10 +55,10 @@ def _query_top_sessions(conn, today_str: str, limit: int = 5) -> list:
                ) as project,
                COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                COUNT(*) as turns
         FROM turns t
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY session_id
         ORDER BY inp + out DESC
         LIMIT ?
@@ -68,12 +68,12 @@ def _query_top_sessions(conn, today_str: str, limit: int = 5) -> list:
 def _query_hour_of_day(conn, today_str: str) -> dict:
     """Get current hour's spend and the hour with peak spend today."""
     rows = conn.execute("""
-        SELECT CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
+        SELECT CAST(strftime('%H', timestamp, 'localtime') AS INTEGER) as hour,
                COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY hour, model ORDER BY hour
     """, (today_str,)).fetchall()
 
@@ -81,7 +81,7 @@ def _query_hour_of_day(conn, today_str: str) -> dict:
     for r in rows:
         h = r["hour"]
         cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0,
-                         r["cr"] or 0, r["cc"] or 0)
+                         r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
         hourly_costs[h] = hourly_costs.get(h, 0) + cost
 
     return hourly_costs
@@ -213,7 +213,7 @@ def generate_pulse(db_path: Path = DB_PATH, window_days: int = 7) -> dict:
 
     for r in today_rows:
         cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0,
-                         r["cr"] or 0, r["cc"] or 0)
+                         r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
         today_cost += cost
         today_inp += r["inp"] or 0
         today_out += r["out"] or 0
@@ -234,7 +234,7 @@ def generate_pulse(db_path: Path = DB_PATH, window_days: int = 7) -> dict:
     for r in baseline_rows:
         daily_costs[r["day"]] += calc_cost(
             r["model"], r["inp"] or 0, r["out"] or 0,
-            r["cr"] or 0, r["cc"] or 0)
+            r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
 
     baseline_days = list(daily_costs.values())
     avg_cost = sum(baseline_days) / len(baseline_days) if baseline_days else 0
@@ -248,7 +248,7 @@ def generate_pulse(db_path: Path = DB_PATH, window_days: int = 7) -> dict:
     top_sessions_out = []
     for s in top_sessions:
         cost = calc_cost(s["model"], s["inp"] or 0, s["out"] or 0,
-                         s["cr"] or 0, s["cc"] or 0)
+                         s["cr"] or 0, s["cc"] or 0, s["cc1h"] or 0)
         entry = {
             "session_id": s["session_id"],
             "project": s["project"],

@@ -136,9 +136,9 @@ def _load_data(db_path):
     today_rows = conn.execute("""
         SELECT COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
-        FROM turns WHERE substr(timestamp, 1, 10) = ?
+        FROM turns WHERE date(timestamp, 'localtime') = ?
         GROUP BY model ORDER BY inp + out DESC
     """, (today_str,)).fetchall()
 
@@ -149,11 +149,16 @@ def _load_data(db_path):
                first_timestamp, last_timestamp
         FROM sessions ORDER BY last_timestamp DESC LIMIT 50
     """).fetchall()
+    from costs import session_cost_map
+    session_costs = session_cost_map(conn)
+    today_sessions = conn.execute(
+        "SELECT COUNT(DISTINCT session_id) AS n FROM turns "
+        "WHERE date(timestamp, 'localtime') = ?", (today_str,)).fetchone()[0]
 
     hourly = conn.execute("""
-        SELECT substr(timestamp, 12, 2) as hour,
+        SELECT strftime('%H', timestamp, 'localtime') as hour,
                SUM(input_tokens + output_tokens) as tokens
-        FROM turns WHERE substr(timestamp, 1, 10) = ?
+        FROM turns WHERE date(timestamp, 'localtime') = ?
         GROUP BY hour ORDER BY hour
     """, (today_str,)).fetchall()
 
@@ -167,7 +172,9 @@ def _load_data(db_path):
 
     return {
         "today_rows": [dict(r) for r in today_rows],
-        "sessions": [dict(r) for r in sessions],
+        "sessions": [{**dict(r), "cost": session_costs.get(r["session_id"], 0.0)}
+                     for r in sessions],
+        "today_sessions": today_sessions,
         "hourly": [dict(r) for r in hourly],
         "burn_15m": (burn_row["t"] or 0) if burn_row else 0,
         "today_str": today_str,
@@ -293,8 +300,9 @@ class TUI:
             inp, out = r["inp"] or 0, r["out"] or 0
             cr, cc = r["cr"] or 0, r["cc"] or 0
             t_inp += inp; t_out += out; t_cr += cr; t_cc += cc
-            t_turns += r["turns"]; t_sess += r["sessions"]
-            t_cost += calc_cost(r["model"], inp, out, cr, cc)
+            t_turns += r["turns"]
+            t_cost += calc_cost(r["model"], inp, out, cr, cc, r["cc1h"] or 0)
+        t_sess = d.get("today_sessions", t_sess)  # a session can use several models
 
         burn_pm = d["burn_15m"] / 15
 
@@ -319,7 +327,7 @@ class TUI:
 
         for r in d["today_rows"]:
             inp, out = r["inp"] or 0, r["out"] or 0
-            cost = calc_cost(r["model"], inp, out, r["cr"] or 0, r["cc"] or 0)
+            cost = calc_cost(r["model"], inp, out, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
             lines.append(f" {r['model'][:28]:<30} {_fmt(inp):>9} {_fmt(out):>9} {GREEN}${cost:>9.4f}{RST}")
 
         # Hourly sparkline
@@ -349,10 +357,7 @@ class TUI:
         for i, s in enumerate(visible):
             idx = i + self.scroll_offset
             tokens = (s["total_input_tokens"] or 0) + (s["total_output_tokens"] or 0)
-            cost = calc_cost(s["model"], s["total_input_tokens"] or 0,
-                           s["total_output_tokens"] or 0,
-                           s["total_cache_read"] or 0,
-                           s["total_cache_creation"] or 0)
+            cost = s["cost"]
 
             sid = (s["session_id"] or "")[:8]
             proj = (s["project_name"] or "unknown")[:23]

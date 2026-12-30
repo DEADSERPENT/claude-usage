@@ -64,16 +64,16 @@ def _get_today_cost(db_path: Path = DB_PATH) -> float:
     rows = conn.execute("""
         SELECT COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY model
     """, (today_str,)).fetchall()
     conn.close()
     total = 0.0
     for r in rows:
         total += calc_cost(r["model"], r["inp"] or 0, r["out"] or 0,
-                          r["cr"] or 0, r["cc"] or 0)
+                          r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
     return total
 
 
@@ -359,10 +359,14 @@ def unblock_claude_binary() -> bool:
 def get_status(db_path: Path = DB_PATH) -> dict:
     """Get current circuit breaker status without taking action."""
     today_cost = _get_today_cost(db_path)
+    has_limit = DAILY_LIMIT_USD > 0
     return {
-        "enabled": DAILY_LIMIT_USD > 0,
+        # Automatic checks need both the switch and a limit.
+        "enabled": bool(CIRCUIT_BREAKER_ENABLED and has_limit),
+        "auto_check": bool(CIRCUIT_BREAKER_ENABLED),
+        "has_limit": has_limit,
         "today_cost": round(today_cost, 4),
         "limit": DAILY_LIMIT_USD,
-        "pct_used": round((today_cost / max(DAILY_LIMIT_USD, 0.01)) * 100, 1),
-        "tripped": today_cost >= DAILY_LIMIT_USD if DAILY_LIMIT_USD > 0 else False,
+        "pct_used": round(today_cost / DAILY_LIMIT_USD * 100, 1) if has_limit else None,
+        "tripped": today_cost >= DAILY_LIMIT_USD if has_limit else False,
     }

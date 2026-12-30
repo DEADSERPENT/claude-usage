@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Claude Code Usage Report</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 13px; color: #1a1a1a; max-width: 900px; margin: 0 auto; padding: 40px 24px; }
+  .header { border-bottom: 3px solid #E07A5F; padding-bottom: 20px; margin-bottom: 30px; }
+  .header h1 { font-size: 24px; color: #1a1a1a; margin-bottom: 4px; }
+  .header p { color: #6B7280; font-size: 13px; }
+  .meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 30px; }
+  .meta-card { background: #f9f9f9; border: 1px solid #e5e5e5; border-radius: 8px; padding: 14px; }
+  .meta-card .label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: #6B7280; margin-bottom: 4px; }
+  .meta-card .value { font-size: 20px; font-weight: 700; }
+  .cost-value { color: #2E9E5A; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 30px; }
+  th { text-align: left; padding: 8px 10px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: #6B7280; border-bottom: 2px solid #e5e5e5; }
+  td { padding: 8px 10px; border-bottom: 1px solid #f0f0f0; }
+  td.cost { font-family: monospace; color: #2E9E5A; font-weight: 600; }
+  tr:hover td { background: #fafafa; }
+  .footer { border-top: 1px solid #e5e5e5; padding-top: 16px; color: #9CA3AF; font-size: 11px; }
+  .total-row td { font-weight: 700; border-top: 2px solid #1a1a1a; background: #f9f9f9; }
+  @media print {
+    body { padding: 20px; }
+    .no-print { display: none; }
+  }
+  .btn { display: inline-block; padding: 8px 16px; background: #E07A5F; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 12px; text-decoration: none; margin-right: 8px; }
+  .btn:hover { opacity: 0.9; }
+  .btn-outline { background: transparent; color: #E07A5F; border: 1px solid #E07A5F; }
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>Claude Code Usage Report</h1>
+  <p>Generated: 2026-12-31T00:08 &middot; Client: N/A &middot; start to now</p>
+</div>
+
+<div class="meta-grid">
+  <div class="meta-card"><div class="label">Total Cost</div><div class="value cost-value">$10.2256</div></div>
+  <div class="meta-card"><div class="label">Sessions</div><div class="value">13</div></div>
+  <div class="meta-card"><div class="label">Turns</div><div class="value">118</div></div>
+  <div class="meta-card"><div class="label">Input Tokens</div><div class="value">2.6K</div></div>
+  <div class="meta-card"><div class="label">Output Tokens</div><div class="value">226.1K</div></div>
+  <div class="meta-card"><div class="label">Models Used</div><div class="value" style="font-size:13px">claude-haiku-4-5-20251001, claude-opus-4-8, claude-opus-5-5, claude-sonnet-4-5-20250929, claude-sonnet-4-6</div></div>
+</div>
+
+<div class="no-print" style="margin-bottom:20px">
+  <button class="btn" onclick="window.print()">Print / Save PDF</button>
+  <button class="btn btn-outline" onclick="downloadCSV()">Download CSV</button>
+</div>
+
+<table>
+<thead><tr>
+  <th>Session</th><th>Project</th><th>Branch</th><th>Model</th>
+  <th>Date</th><th>Turns</th><th>Input</th><th>Output</th><th>Cost</th>
+</tr></thead>
+<tbody>
+<tr>
+            <td>81767bb8</td><td>code/today</td><td>main</td>
+            <td>claude-haiku-4-5-20251001</td><td>2026-12-31</td><td>3</td>
+            <td>30</td><td>3.0K</td>
+            <td class="cost">$0.1311</td>
+        </tr>
+<tr>
+            <td>9965dba6</td><td>code/proj1</td><td>feat/x</td>
+            <td>claude-opus-4-8</td><td>2026-12-28</td><td>11</td>
+            <td>256</td><td>23.0K</td>
+            <td class="cost">$1.0945</td>
+        </tr>
+<tr>
+            <td>35f007cb</td><td>code/proj0</td><td>feat/x</td>
+            <td>claude-haiku-4-5-20251001</td><td>2026-12-28</td><td>6</td>
+            <td>161</td><td>12.2K</td>
+            <td class="cost">$0.4411</td>
+        </tr>
+<tr>
+            <td>b32cd0ce</td><td>code/proj2</td><td>main</td>
+            <td>claude-sonnet-4-6</td><td>2026-12-27</td><td>14</td>
+            <td>354</td><td>28.3K</td>
+            <td class="cost">$1.3040</td>
+        </tr>
+<tr>
+            <td>e415ccac</td><td>code/proj0</td><td>main</td>
+            <td>claude-opus-4-8</td><td>2026-12-25</td><td>8</td>
+            <td>174</td><td>16.7K</td>
+            <td class="cost">$0.6945</td>
+        </tr>
+<tr>
+            <td>760056f4</td><td>code/proj2</td><td>feat/x</td>
+            <td>claude-opus-4-8</td><td>2026-12-23</td><td>9</td>
+            <td>195</td><td>17.9K</td>
+            <td class="cost">$0.7406</td>
+        </tr>
+<tr>
+            <td>3ed00f00</td><td>code/proj2</td><td>feat/x</td>
+            <td>claude-opus-5-5</td><td>2026-12-23</td><td>4</td>
+            <td>52</td><td>6.1K</td>
+            <td class="cost">$0.3506</td>
+        </tr>
+<tr>
+            <td>8cdf0781</td><td>code/proj1</td><td>feat/x</td>
+            <td>claude-sonnet-4-5-20250929</td><td>2026-12-23</td><td>11</td>
+            <td>249</td><td>15.4K</td>
+            <td class="cost">$0.9584</td>
+        </tr>
+<tr>
+            <td>56ace6df</td><td>code/proj0</td><td>feat/x</td>
+            <td>claude-sonnet-4-5-20250929</td><td>2026-12-20</td><td>9</td>
+            <td>227</td><td>18.4K</td>
+            <td class="cost">$0.7644</td>
+        </tr>
+<tr>
+            <td>6b1354c9</td><td>code/proj1</td><td>main</td>
+            <td>claude-opus-4-8</td><td>2026-12-20</td><td>12</td>
+            <td>214</td><td>19.1K</td>
+            <td class="cost">$0.9010</td>
+        </tr>
+<tr>
+            <td>a419fd10</td><td>code/proj1</td><td>main</td>
+            <td>claude-opus-5-5</td><td>2026-12-17</td><td>10</td>
+            <td>253</td><td>26.5K</td>
+            <td class="cost">$0.8494</td>
+        </tr>
+<tr>
+            <td>224b5016</td><td>code/proj0</td><td>main</td>
+            <td>claude-opus-4-8</td><td>2026-12-14</td><td>7</td>
+            <td>155</td><td>11.2K</td>
+            <td class="cost">$0.4733</td>
+        </tr>
+<tr>
+            <td>97388b49</td><td>code/proj2</td><td>main</td>
+            <td>claude-opus-5-5</td><td>2026-12-10</td><td>14</td>
+            <td>311</td><td>28.1K</td>
+            <td class="cost">$1.5226</td>
+        </tr>
+
+<tr class="total-row">
+  <td colspan="5"><strong>TOTAL</strong></td>
+  <td>118</td>
+  <td>2.6K</td>
+  <td>226.1K</td>
+  <td class="cost">$10.2256</td>
+</tr>
+</tbody>
+</table>
+
+<div class="footer">
+  <p>This report was generated by Claude Code Usage Dashboard. Cost estimates are based on Anthropic API pricing.</p>
+  <p>Project filter: All Projects &middot; Date range: start to now</p>
+</div>
+
+<script>
+const reportData = [
+  {
+    "id": "81767bb8",
+    "project": "code/today",
+    "branch": "main",
+    "model": "claude-haiku-4-5-20251001",
+    "date": "2026-12-31",
+    "turns": 3,
+    "input": 30,
+    "output": 3000,
+    "cost": 0.13109
+  },
+  {
+    "id": "9965dba6",
+    "project": "code/proj1",
+    "branch": "feat/x",
+    "model": "claude-opus-4-8",
+    "date": "2026-12-28",
+    "turns": 11,
+    "input": 256,
+    "output": 23017,
+    "cost": 1.094546
+  },
+  {
+    "id": "35f007cb",
+    "project": "code/proj0",
+    "branch": "feat/x",
+    "model": "claude-haiku-4-5-20251001",
+    "date": "2026-12-28",
+    "turns": 6,
+    "input": 161,
+    "output": 12237,
+    "cost": 0.441136
+  },
+  {
+    "id": "b32cd0ce",
+    "project": "code/proj2",
+    "branch": "main",
+    "model": "claude-sonnet-4-6",
+    "date": "2026-12-27",
+    "turns": 14,
+    "input": 354,
+    "output": 28341,
+    "cost": 1.303953
+  },
+  {
+    "id": "e415ccac",
+    "project": "code/proj0",
+    "branch": "main",
+    "model": "claude-opus-4-8",
+    "date": "2026-12-25",
+    "turns": 8,
+    "input": 174,
+    "output": 16745,
+    "cost": 0.694481
+  },
+  {
+    "id": "760056f4",
+    "project": "code/proj2",
+    "branch": "feat/x",
+    "model": "claude-opus-4-8",
+    "date": "2026-12-23",
+    "turns": 9,
+    "input": 195,
+    "output": 17942,
+    "cost": 0.740615
+  },
+  {
+    "id": "3ed00f00",
+    "project": "code/proj2",
+    "branch": "feat/x",
+    "model": "claude-opus-5-5",
+    "date": "2026-12-23",
+    "turns": 4,
+    "input": 52,
+    "output": 6088,
+    "cost": 0.350629
+  },
+  {
+    "id": "8cdf0781",
+    "project": "code/proj1",
+    "branch": "feat/x",
+    "model": "claude-sonnet-4-5-20250929",
+    "date": "2026-12-23",
+    "turns": 11,
+    "input": 249,
+    "output": 15357,
+    "cost": 0.958445
+  },
+  {
+    "id": "56ace6df",
+    "project": "code/proj0",
+    "branch": "feat/x",
+    "model": "claude-sonnet-4-5-20250929",
+    "date": "2026-12-20",
+    "turns": 9,
+    "input": 227,
+    "output": 18439,
+    "cost": 0.764385
+  },
+  {
+    "id": "6b1354c9",
+    "project": "code/proj1",
+    "branch": "main",
+    "model": "claude-opus-4-8",
+    "date": "2026-12-20",
+    "turns": 12,
+    "input": 214,
+    "output": 19081,
+    "cost": 0.900986
+  },
+  {
+    "id": "a419fd10",
+    "project": "code/proj1",
+    "branch": "main",
+    "model": "claude-opus-5-5",
+    "date": "2026-12-17",
+    "turns": 10,
+    "input": 253,
+    "output": 26503,
+    "cost": 0.849399
+  },
+  {
+    "id": "224b5016",
+    "project": "code/proj0",
+    "branch": "main",
+    "model": "claude-opus-4-8",
+    "date": "2026-12-14",
+    "turns": 7,
+    "input": 155,
+    "output": 11229,
+    "cost": 0.473308
+  },
+  {
+    "id": "97388b49",
+    "project": "code/proj2",
+    "branch": "main",
+    "model": "claude-opus-5-5",
+    "date": "2026-12-10",
+    "turns": 14,
+    "input": 311,
+    "output": 28123,
+    "cost": 1.522618
+  }
+];
+function downloadCSV() {
+  const headers = ['Session','Project','Branch','Model','Date','Turns','Input','Output','Cost'];
+  const rows = reportData.map(s => [s.id,s.project,s.branch,s.model,s.date,s.turns,s.input,s.output,s.cost]);
+  const csv = [headers.join(','), ...rows.map(r => r.map(v => '"'+String(v).replace(/"/g,'""')+'"').join(','))].join('\n');
+  const blob = new Blob([csv], {type:'text/csv'});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = 'usage_report.csv'; a.click();
+}
+</script>
+</body>
+</html>

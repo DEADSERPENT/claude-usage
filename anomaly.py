@@ -52,24 +52,24 @@ def detect_anomalies(db_path: Path = DB_PATH, window_days: int = None,
     # Get daily aggregates for the baseline window (excluding today).
     # Group by (day, model) so cost is computed per-model then summed per day.
     daily_rows = conn.execute("""
-        SELECT substr(timestamp, 1, 10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                SUM(input_tokens + output_tokens) as total_tokens,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                COUNT(*) as turns,
                COUNT(DISTINCT session_id) as sessions
         FROM turns
-        WHERE substr(timestamp, 1, 10) >= ? AND substr(timestamp, 1, 10) < ?
+        WHERE date(timestamp, 'localtime') >= ? AND date(timestamp, 'localtime') < ?
         GROUP BY day ORDER BY day
     """, (window_start, today_str)).fetchall()
 
     daily_model_rows = conn.execute("""
-        SELECT substr(timestamp, 1, 10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
         FROM turns
-        WHERE substr(timestamp, 1, 10) >= ? AND substr(timestamp, 1, 10) < ?
+        WHERE date(timestamp, 'localtime') >= ? AND date(timestamp, 'localtime') < ?
         GROUP BY day, model ORDER BY day
     """, (window_start, today_str)).fetchall()
 
@@ -77,30 +77,30 @@ def detect_anomalies(db_path: Path = DB_PATH, window_days: int = None,
     today_row = conn.execute("""
         SELECT SUM(input_tokens + output_tokens) as total_tokens,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                COUNT(*) as turns,
                COUNT(DISTINCT session_id) as sessions
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
     """, (today_str,)).fetchone()
 
     # Get today's cost by model
     today_cost_rows = conn.execute("""
         SELECT COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY model
     """, (today_str,)).fetchall()
 
     # Get hourly data for today to detect intra-day spikes
     hourly_rows = conn.execute("""
-        SELECT substr(timestamp, 1, 13) as hour,
+        SELECT strftime('%Y-%m-%dT%H', timestamp, 'localtime') as hour,
                SUM(input_tokens + output_tokens) as total_tokens,
                COUNT(*) as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY hour ORDER BY hour
     """, (today_str,)).fetchall()
 
@@ -110,7 +110,7 @@ def detect_anomalies(db_path: Path = DB_PATH, window_days: int = None,
                SUM(input_tokens + output_tokens) as total_tokens,
                COUNT(*) as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY session_id
         ORDER BY total_tokens DESC
         LIMIT 10
@@ -143,13 +143,13 @@ def detect_anomalies(db_path: Path = DB_PATH, window_days: int = None,
         for r in daily_model_rows:
             daily_cost_totals[r["day"]] += calc_cost(
                 r["model"], r["inp"] or 0, r["out"] or 0,
-                r["cr"] or 0, r["cc"] or 0)
+                r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
         baseline_costs = [daily_cost_totals[r["day"]] for r in daily_rows
                           if r["day"] in daily_cost_totals]
 
         today_cost = sum(
             calc_cost(r["model"], r["inp"] or 0, r["out"] or 0,
-                      r["cr"] or 0, r["cc"] or 0)
+                      r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
             for r in today_cost_rows
         )
         mean_cost, std_cost = _mean_stddev(baseline_costs)
@@ -249,7 +249,7 @@ def get_recent_anomalies(db_path: Path = DB_PATH, days: int = 7, limit: int = 50
         SELECT id, detected_at, metric, value, baseline, factor,
                severity, message, session_id, acknowledged
         FROM anomalies
-        WHERE detected_at >= ?
+        WHERE date(detected_at, 'localtime') >= ?
         ORDER BY detected_at DESC
         LIMIT ?
     """, (cutoff, limit)).fetchall()

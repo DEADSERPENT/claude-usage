@@ -95,14 +95,17 @@ def archive_month(month: str, db_path: Path = DB_PATH,
             session_id TEXT, timestamp TEXT, model TEXT,
             input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
             cache_read_tokens INTEGER DEFAULT 0, cache_creation_tokens INTEGER DEFAULT 0,
-            tool_name TEXT, cwd TEXT, user_id TEXT DEFAULT 'default'
+            tool_name TEXT, cwd TEXT, user_id TEXT DEFAULT 'default',
+            message_id TEXT, request_id TEXT,
+            cache_creation_1h_tokens INTEGER DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS sessions (
             session_id TEXT PRIMARY KEY, project_name TEXT,
             first_timestamp TEXT, last_timestamp TEXT, git_branch TEXT,
             total_input_tokens INTEGER DEFAULT 0, total_output_tokens INTEGER DEFAULT 0,
             total_cache_read INTEGER DEFAULT 0, total_cache_creation INTEGER DEFAULT 0,
-            model TEXT, turn_count INTEGER DEFAULT 0, user_id TEXT DEFAULT 'default'
+            model TEXT, turn_count INTEGER DEFAULT 0, user_id TEXT DEFAULT 'default',
+            rolled_up_cost_usd REAL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS archive_meta (
             key TEXT PRIMARY KEY, value TEXT
@@ -190,8 +193,10 @@ def archive_month(month: str, db_path: Path = DB_PATH,
         else:
             conn.execute("DELETE FROM sessions WHERE session_id = ?", (sid,))
 
-    conn.execute("VACUUM")
+    # VACUUM cannot run inside a transaction; committing first also makes
+    # sure the session totals match the turns that were removed.
     conn.commit()
+    conn.execute("VACUUM")
     conn.close()
 
     original_size = archive_gz_path.stat().st_size

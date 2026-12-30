@@ -35,6 +35,7 @@ from config import (
     SCAN_INTERVAL_SECS,
     get_pricing_for_model,
     calc_cost as estimate_cost,
+    to_local,
 )
 
 
@@ -42,8 +43,8 @@ def get_pricing(model: str) -> dict:
     return get_pricing_for_model(model)
 
 
-def calc_cost(model, inp, out, cache_read, cache_creation):
-    return estimate_cost(model, inp, out, cache_read, cache_creation)
+def calc_cost(model, inp, out, cache_read, cache_creation, cache_creation_1h=0):
+    return estimate_cost(model, inp, out, cache_read, cache_creation, cache_creation_1h)
 
 def fmt(n):
     if n >= 1_000_000:
@@ -78,7 +79,15 @@ def require_db():
     if not DB_PATH.exists():
         print("Database not found. Run: python cli.py scan")
         sys.exit(1)
-    return sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH)
+    has_tables = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sessions'"
+    ).fetchone()[0]
+    if not has_tables:
+        conn.close()
+        print("No usage data yet. Run: python cli.py scan")
+        sys.exit(1)
+    return conn
 
 
 def _get_user_role(conn: sqlite3.Connection, user_id: str) -> str:
@@ -125,10 +134,10 @@ def cmd_today():
             SUM(input_tokens)          as inp,
             SUM(output_tokens)         as out,
             SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
+            SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
             COUNT(*)                   as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY model
         ORDER BY inp + out DESC
     """, (today,)).fetchall()
@@ -136,7 +145,7 @@ def cmd_today():
     sessions = conn.execute("""
         SELECT COUNT(DISTINCT session_id) as cnt
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
     """, (today,)).fetchone()
 
     print()
@@ -153,7 +162,7 @@ def cmd_today():
     total_cost = 0.0
 
     for r in rows:
-        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
+        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
         total_cost += cost
         total_inp += r["inp"] or 0
         total_out += r["out"] or 0
@@ -201,16 +210,26 @@ def cmd_stats():
         FROM sessions
     """).fetchone()
 
+    # Per-model figures come from the turns themselves (plus days already
+    # rolled up by retention), so a session that mixed models is split
+    # correctly instead of being priced entirely at its last model.
     by_model = conn.execute("""
-        SELECT
-            COALESCE(model, 'unknown') as model,
-            SUM(total_input_tokens)    as inp,
-            SUM(total_output_tokens)   as out,
-            SUM(total_cache_read)      as cr,
-            SUM(total_cache_creation)  as cc,
-            SUM(turn_count)            as turns,
-            COUNT(*)                   as sessions
-        FROM sessions
+        SELECT model,
+               SUM(inp) as inp, SUM(out) as out, SUM(cr) as cr, SUM(cc) as cc,
+               SUM(cc1h) as cc1h, SUM(turns) as turns, MAX(sessions) as sessions
+        FROM (
+            SELECT COALESCE(model, 'unknown') as model,
+                   SUM(input_tokens) as inp, SUM(output_tokens) as out,
+                   SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
+                   COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
+            FROM turns GROUP BY 1
+            UNION ALL
+            SELECT COALESCE(model, 'unknown'),
+                   SUM(total_input_tokens), SUM(total_output_tokens),
+                   SUM(total_cache_read), SUM(total_cache_creation), 0,
+                   SUM(turn_count), 0
+            FROM daily_rollups GROUP BY 1
+        )
         GROUP BY model
         ORDER BY inp + out DESC
     """).fetchall()
@@ -235,7 +254,7 @@ def cmd_stats():
             AVG(daily_cost) as avg_cost
         FROM (
             SELECT
-                substr(timestamp, 1, 10) as day,
+                date(timestamp, 'localtime') as day,
                 SUM(input_tokens) as daily_inp,
                 SUM(output_tokens) as daily_out,
                 0.0 as daily_cost
@@ -246,7 +265,7 @@ def cmd_stats():
     """).fetchone()
 
     total_cost = sum(
-        calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
+        calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
         for r in by_model
     )
 
@@ -255,24 +274,24 @@ def cmd_stats():
     print("  Claude Code Usage - All-Time Statistics")
     hr("=")
 
-    first_date = (totals["first"] or "")[:10]
-    last_date = (totals["last"] or "")[:10]
+    first_date = to_local(totals["first"], "%Y-%m-%d")
+    last_date = to_local(totals["last"], "%Y-%m-%d")
     print(f"  Period:           {first_date} to {last_date}")
     print(f"  Total sessions:   {totals['sessions'] or 0:,}")
     print(f"  Total turns:      {fmt(totals['turns'] or 0)}")
     print()
     print(f"  Input tokens:     {fmt(totals['inp'] or 0):<12}  (raw prompt tokens)")
     print(f"  Output tokens:    {fmt(totals['out'] or 0):<12}  (generated tokens)")
-    print(f"  Cache read:       {fmt(totals['cr'] or 0):<12}  (90% cheaper than input)")
-    print(f"  Cache creation:   {fmt(totals['cc'] or 0):<12}  (25% premium on input)")
+    print(f"  Cache read:       {fmt(totals['cr'] or 0):<12}  (billed at 2.5-10% of the input price)")
+    print(f"  Cache creation:   {fmt(totals['cc'] or 0):<12}  (1.25x input for 5-min cache, 2x for 1-hour)")
     print()
     print(f"  Est. total cost:  ${total_cost:.4f}")
     hr()
 
     print("  By Model:")
     for r in by_model:
-        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
-        print(f"    {r['model']:<30}  sessions={r['sessions']:<4}  turns={fmt(r['turns'] or 0):<6}  "
+        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
+        print(f"    {r['model']:<30}  sessions={r['sessions'] or 0:<4}  turns={fmt(r['turns'] or 0):<6}  "
               f"in={fmt(r['inp'] or 0):<8}  out={fmt(r['out'] or 0):<8}  cost={fmt_cost(cost)}")
 
     hr()
@@ -283,7 +302,7 @@ def cmd_stats():
 
     if daily_avg["avg_inp"]:
         hr()
-        print("  Daily Average (last 30 days):")
+        print("  Average per active day (last 30 days):")
         print(f"    Input:   {fmt(int(daily_avg['avg_inp'] or 0))}")
         print(f"    Output:  {fmt(int(daily_avg['avg_out'] or 0))}")
 
@@ -309,8 +328,20 @@ def cmd_live():
             return f'  {bar}'
         return '  ' + '-' * W
 
+    from scanner import scan as _scan
+    last_scan = 0.0
+
     try:
         while True:
+            # Read new transcript lines so the view is actually live, not
+            # only up to date when the dashboard or daemon happens to run.
+            if time.time() - last_scan >= SCAN_INTERVAL_SECS:
+                try:
+                    _scan(verbose=False)
+                except Exception:
+                    pass
+                last_scan = time.time()
+
             if not DB_PATH.exists():
                 print(f"{CLEAR}  Database not found. Run: python cli.py scan")
                 time.sleep(3)
@@ -324,12 +355,15 @@ def cmd_live():
             today_rows = conn.execute("""
                 SELECT COALESCE(model,'unknown') as model,
                        SUM(input_tokens) as inp, SUM(output_tokens) as out,
-                       SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+                       SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h,
                        COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
-                FROM turns WHERE substr(timestamp,1,10)=?
+                FROM turns WHERE date(timestamp, 'localtime')=?
                 GROUP BY model ORDER BY inp+out DESC
             """, (today_str,)).fetchall()
 
+            today_sessions = conn.execute(
+                "SELECT COUNT(DISTINCT session_id) AS n FROM turns "
+                "WHERE date(timestamp, 'localtime')=?", (today_str,)).fetchone()["n"]
             cut15 = (datetime.utcnow()-timedelta(minutes=15)).strftime('%Y-%m-%dT%H:%M:%S')
             cut1h = (datetime.utcnow()-timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%S')
             b15 = conn.execute("SELECT SUM(input_tokens+output_tokens) as t FROM turns WHERE timestamp>=?", (cut15,)).fetchone()
@@ -345,7 +379,7 @@ def cmd_live():
             try:
                 anomaly_count = conn.execute("""
                     SELECT COUNT(*) as cnt FROM anomalies
-                    WHERE substr(detected_at, 1, 10) = ? AND acknowledged = 0
+                    WHERE date(detected_at, 'localtime') = ? AND acknowledged = 0
                 """, (today_str,)).fetchone()["cnt"]
             except Exception:
                 pass
@@ -358,8 +392,9 @@ def cmd_live():
                 inp=r['inp'] or 0; out=r['out'] or 0
                 cr=r['cr'] or 0;   cc=r['cc'] or 0
                 t_inp+=inp; t_out+=out; t_cr+=cr; t_cc+=cc
-                t_turns+=r['turns']; t_sess+=r['sessions']
-                t_cost+=calc_cost(r['model'], inp, out, cr, cc)
+                t_turns+=r['turns']
+                t_cost+=calc_cost(r['model'], inp, out, cr, cc, r['cc1h'] or 0)
+            t_sess = today_sessions  # a session can use several models
 
             burn15 = (b15['t'] or 0) / 15
             burn1h = (b1h['t'] or 0) / 60
@@ -378,7 +413,7 @@ def cmd_live():
             print(f"  {'-'*32} {'-'*9} {'-'*9}  {'-'*10}")
             for r in today_rows:
                 inp=r['inp'] or 0; out=r['out'] or 0
-                cost=calc_cost(r['model'], inp, out, r['cr'] or 0, r['cc'] or 0)
+                cost=calc_cost(r['model'], inp, out, r['cr'] or 0, r['cc'] or 0, r['cc1h'] or 0)
                 m = r['model'][:32] if len(r['model']) > 32 else r['model']
                 print(f"  {m:<32} {fmt(inp):>9} {fmt(out):>9}  ${cost:>9.4f}")
             print(f"  {'-'*32} {'-'*9} {'-'*9}  {'-'*10}")
@@ -395,7 +430,7 @@ def cmd_live():
             print()
 
             if last:
-                ts    = last['timestamp'][:19].replace('T', ' ')
+                ts    = to_local(last['timestamp'], '%Y-%m-%d %H:%M:%S')
                 model = (last['model'] or '')[:28]
                 branch = f"  [{last['git_branch']}]" if last['git_branch'] else ''
                 print(sep('Last Turn'))
@@ -409,7 +444,8 @@ def cmd_live():
                 print()
 
             print(sep())
-            print(f"  {DIM}Refreshing every 2s  |  Ctrl+C to stop{RST}")
+            print(f"  {DIM}Refreshing every 2s, reading new transcripts every "
+                  f"{SCAN_INTERVAL_SECS}s  |  Ctrl+C to stop{RST}")
 
             time.sleep(2)
 
@@ -429,10 +465,10 @@ def cmd_forecast():
     now       = datetime.now()
 
     hourly = conn.execute("""
-        SELECT substr(timestamp,1,13) as hour,
+        SELECT strftime('%Y-%m-%dT%H', timestamp, 'localtime') as hour,
                COALESCE(model,'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
         FROM turns
         WHERE timestamp >= datetime('now','-24 hours')
         GROUP BY hour, model ORDER BY hour
@@ -441,14 +477,14 @@ def cmd_forecast():
     today_rows = conn.execute("""
         SELECT COALESCE(model,'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-        FROM turns WHERE substr(timestamp,1,10)=? GROUP BY model
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
+        FROM turns WHERE date(timestamp, 'localtime')=? GROUP BY model
     """, (today_str,)).fetchall()
 
     dow_rows = conn.execute("""
         SELECT strftime('%w', day) as dow, AVG(daily_tok) as avg_tok
         FROM (
-            SELECT substr(timestamp,1,10) as day,
+            SELECT date(timestamp, 'localtime') as day,
                    SUM(input_tokens+output_tokens) as daily_tok
             FROM turns
             WHERE timestamp >= datetime('now','-28 days')
@@ -457,7 +493,7 @@ def cmd_forecast():
     """).fetchall()
 
     peak = conn.execute("""
-        SELECT substr(timestamp,1,10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                SUM(input_tokens+output_tokens) as total
         FROM turns GROUP BY day ORDER BY total DESC LIMIT 1
     """).fetchone()
@@ -495,7 +531,7 @@ def cmd_forecast():
         inp=r["inp"] or 0; out=r["out"] or 0
         cr=r["cr"] or 0;   cc=r["cc"] or 0
         t_inp+=inp; t_out+=out; t_cr+=cr; t_cc+=cc
-        t_cost+=calc_cost(r["model"], inp, out, cr, cc)
+        t_cost+=calc_cost(r["model"], inp, out, cr, cc, r["cc1h"] or 0)
 
     t_tokens = t_inp + t_out
     cpt      = t_cost / max(t_tokens, 1)
@@ -610,11 +646,13 @@ def cmd_export():
     params = []
     if range_days:
         cutoff = (date.today() - timedelta(days=range_days)).isoformat()
-        query += " WHERE last_timestamp >= ?"
+        query += " WHERE date(last_timestamp, 'localtime') >= ?"
         params.append(cutoff)
     query += " ORDER BY last_timestamp DESC"
 
     rows = conn.execute(query, params).fetchall()
+    from costs import session_cost_map
+    session_costs = session_cost_map(conn)
     conn.close()
 
     if not rows:
@@ -625,11 +663,7 @@ def cmd_export():
         data = []
         for r in rows:
             row = dict(r)
-            row["est_cost_usd"] = round(calc_cost(
-                row["model"],
-                row["total_input_tokens"] or 0, row["total_output_tokens"] or 0,
-                row["total_cache_read"] or 0, row["total_cache_creation"] or 0,
-            ), 6)
+            row["est_cost_usd"] = round(session_costs.get(row["session_id"], 0.0), 6)
             data.append(row)
 
         out_path = output_path or "claude_usage_export.json"
@@ -650,11 +684,7 @@ def cmd_export():
             writer.writeheader()
             for r in rows:
                 row = dict(r)
-                row["est_cost_usd"] = round(calc_cost(
-                    row["model"],
-                    row["total_input_tokens"] or 0, row["total_output_tokens"] or 0,
-                    row["total_cache_read"] or 0, row["total_cache_creation"] or 0,
-                ), 6)
+                row["est_cost_usd"] = round(session_costs.get(row["session_id"], 0.0), 6)
                 writer.writerow(row)
         print(f"Exported {len(rows)} sessions to {out_path}")
 
@@ -759,8 +789,8 @@ def cmd_replay():
     print(f"  Branch:   {session['git_branch'] or '(none)'}")
     print(f"  Model:    {session['model']}")
     print(f"  Turns:    {session['turn_count']}")
-    print(f"  Period:   {(session['first_timestamp'] or '')[:19]} -> "
-          f"{(session['last_timestamp'] or '')[:19]}")
+    print(f"  Period:   {to_local(session['first_timestamp'], '%Y-%m-%d %H:%M:%S')} -> "
+          f"{to_local(session['last_timestamp'], '%Y-%m-%d %H:%M:%S')}")
     hr()
     print()
 
@@ -768,7 +798,7 @@ def cmd_replay():
     running_tokens = 0
 
     for i, t in enumerate(turns, 1):
-        ts = (t["timestamp"] or "")[:19].replace("T", " ")
+        ts = to_local(t["timestamp"], "%Y-%m-%d %H:%M:%S")
         model = t["model"] or "unknown"
         inp = t["input_tokens"] or 0
         out = t["output_tokens"] or 0
@@ -814,20 +844,10 @@ def cmd_branches():
 
     cutoff = (date.today() - timedelta(days=days)).isoformat()
 
-    rows = conn.execute("""
-        SELECT COALESCE(git_branch, '(none)') as branch,
-               SUM(total_input_tokens) as inp,
-               SUM(total_output_tokens) as out,
-               SUM(total_cache_read) as cr,
-               SUM(total_cache_creation) as cc,
-               SUM(turn_count) as turns,
-               COUNT(*) as sessions,
-               GROUP_CONCAT(DISTINCT project_name) as projects
-        FROM sessions
-        WHERE last_timestamp >= ?
-        GROUP BY branch
-        ORDER BY inp + out DESC
-    """, (cutoff,)).fetchall()
+    from costs import group_sessions
+    rows = group_sessions(conn, "COALESCE(NULLIF(git_branch, ''), '(none)')",
+                          "WHERE date(last_timestamp, 'localtime') >= ?", (cutoff,),
+                          label="branch")
     conn.close()
 
     print()
@@ -846,8 +866,7 @@ def cmd_branches():
     total_cost = 0
     for r in rows:
         tokens = (r["inp"] or 0) + (r["out"] or 0)
-        cost = calc_cost("default", r["inp"] or 0, r["out"] or 0,
-                         r["cr"] or 0, r["cc"] or 0)
+        cost = r["cost"]
         total_cost += cost
         branch = r["branch"][:28]
         print(f"  {branch:<30} {fmt(tokens):>12} {fmt_cost(cost):>10} "
@@ -858,9 +877,8 @@ def cmd_branches():
 
     # Find the most expensive branch
     if rows:
-        top = rows[0]
-        top_cost = calc_cost("default", top["inp"] or 0, top["out"] or 0,
-                             top["cr"] or 0, top["cc"] or 0)
+        top = max(rows, key=lambda r: r["cost"])
+        top_cost = top["cost"]
         projs = (top["projects"] or "").split(",")[:3]
         print(f"  Most expensive: {top['branch']} (${top_cost:.4f})")
         if projs:
@@ -1294,7 +1312,7 @@ def cmd_graph():
                SUM(turn_count) as turns,
                SUM(total_input_tokens + total_output_tokens) as tokens
         FROM sessions
-        WHERE last_timestamp >= ?
+        WHERE date(last_timestamp, 'localtime') >= ?
         GROUP BY project, branch, model
         ORDER BY tokens DESC
         LIMIT 150
@@ -1493,12 +1511,13 @@ def cmd_tag():
             ORDER BY s.last_timestamp DESC
         """, (tag_name,)).fetchall()
 
+        from costs import session_cost_map
+        session_costs = session_cost_map(conn)
         print(f"\n  Sessions tagged '{tag_name}': {len(rows)}")
         hr()
         total_cost = 0
         for r in rows:
-            cost = calc_cost(r["model"], r["total_input_tokens"] or 0,
-                           r["total_output_tokens"] or 0, 0, 0)
+            cost = session_costs.get(r["session_id"], 0.0)
             total_cost += cost
             print(f"  {r['session_id'][:8]}  {(r['project_name'] or 'unknown')[:25]:<25}  "
                   f"{(r['model'] or 'unknown')[:20]:<20}  ${cost:.4f}")
@@ -1550,8 +1569,8 @@ def cmd_simulate():
     rows = conn.execute("""
         SELECT COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-        FROM turns WHERE substr(timestamp, 1, 10) >= ?
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
+        FROM turns WHERE date(timestamp, 'localtime') >= ?
         GROUP BY model ORDER BY inp + out DESC
     """, (cutoff,)).fetchall()
     conn.close()
@@ -1566,7 +1585,7 @@ def cmd_simulate():
     print(f"  {'-'*30} {'-'*10} {'-'*10} {'-'*10}")
 
     for r in rows:
-        actual = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
+        actual = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
         simulated = calc_cost_with_pricing(custom_pricing, r["model"],
                                            r["inp"] or 0, r["out"] or 0,
                                            r["cr"] or 0, r["cc"] or 0)
@@ -1664,10 +1683,19 @@ def cmd_circuit_breaker():
         hr()
         print("  Circuit Breaker Status")
         hr()
-        print(f"  Enabled:    {'Yes' if status['enabled'] else 'No (set CLAUDE_USAGE_DAILY_LIMIT_USD)'}")
+        if status['enabled']:
+            enabled = "Yes (checked after every scan)"
+        elif not status['has_limit']:
+            enabled = "No (set CLAUDE_USAGE_DAILY_LIMIT_USD)"
+        else:
+            enabled = "No (set CLAUDE_USAGE_CIRCUIT_BREAKER=1 for automatic checks)"
+        print(f"  Enabled:    {enabled}")
         print(f"  Today cost: ${status['today_cost']:.4f}")
-        print(f"  Limit:      ${status['limit']:.2f}")
-        print(f"  Used:       {status['pct_used']:.1f}%")
+        if status['has_limit']:
+            print(f"  Limit:      ${status['limit']:.2f}")
+            print(f"  Used:       {status['pct_used']:.1f}%")
+        else:
+            print("  Limit:      not set")
         print(f"  Tripped:    {'YES' if status['tripped'] else 'No'}")
         hr()
         print()
@@ -1724,10 +1752,12 @@ def cmd_redact_export():
     params = []
     if range_days:
         cutoff = (date.today() - timedelta(days=range_days)).isoformat()
-        query += " WHERE last_timestamp >= ?"
+        query += " WHERE date(last_timestamp, 'localtime') >= ?"
         params.append(cutoff)
     query += " ORDER BY last_timestamp DESC"
     rows = conn.execute(query, params).fetchall()
+    from costs import session_cost_map
+    session_costs = session_cost_map(conn)
     conn.close()
 
     if not rows:
@@ -1745,9 +1775,7 @@ def cmd_redact_export():
         row = dict(r)
         row["project_name"] = _redact(row["project_name"])
         row["git_branch"] = _redact(row["git_branch"]) if row["git_branch"] else ""
-        row["est_cost_usd"] = round(calc_cost(
-            row["model"], row["total_input_tokens"] or 0, row["total_output_tokens"] or 0,
-            row["total_cache_read"] or 0, row["total_cache_creation"] or 0), 6)
+        row["est_cost_usd"] = round(session_costs.get(row["session_id"], 0.0), 6)
         data.append(row)
 
     if format_type == "json":
@@ -1774,6 +1802,7 @@ def cmd_search():
         print("  Searches project names, branches, models, and session IDs")
         return
 
+    require_db().close()   # don't let the search create an empty database
     from scanner import search_sessions_fts
     results = search_sessions_fts(query, DB_PATH)
 
@@ -1798,7 +1827,7 @@ def cmd_search():
         proj = (r.get("project_name", "") or "unknown")[:28]
         model = (r.get("model", "") or "unknown")[:20]
         turns = r.get("turn_count", 0) or 0
-        last = (r.get("last_timestamp", "") or "")[:10]
+        last = to_local(r.get("last_timestamp"), "%Y-%m-%d")
         print(f"  {sid:<10} {proj:<30} {model:<22} {turns:>6} {last:>12}")
     print()
 

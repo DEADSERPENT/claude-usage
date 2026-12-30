@@ -10,7 +10,7 @@ import sqlite3
 from datetime import date, timedelta, datetime
 from pathlib import Path
 
-from config import DB_PATH, calc_cost, PRICING
+from config import DB_PATH, calc_cost, PRICING, to_local
 
 
 def generate_invoice(db_path: Path = DB_PATH, project: str = None,
@@ -37,7 +37,7 @@ def generate_invoice(db_path: Path = DB_PATH, project: str = None,
         query += " AND s.project_name LIKE ?"
         params.append(f"%{project}%")
     if date_from:
-        query += " AND s.last_timestamp >= ?"
+        query += " AND date(s.last_timestamp, 'localtime') >= ?"
         params.append(date_from)
     if date_to:
         query += " AND s.last_timestamp <= ?"
@@ -50,6 +50,8 @@ def generate_invoice(db_path: Path = DB_PATH, project: str = None,
     query += " ORDER BY s.last_timestamp DESC"
 
     rows = conn.execute(query, params).fetchall()
+    from costs import session_cost_map
+    session_costs = session_cost_map(conn)
     conn.close()
 
     if not rows:
@@ -62,10 +64,7 @@ def generate_invoice(db_path: Path = DB_PATH, project: str = None,
     models_used = set()
 
     for r in rows:
-        cost = calc_cost(r["model"], r["total_input_tokens"] or 0,
-                        r["total_output_tokens"] or 0,
-                        r["total_cache_read"] or 0,
-                        r["total_cache_creation"] or 0)
+        cost = session_costs.get(r["session_id"], 0.0)
         total_cost += cost
         total_input += r["total_input_tokens"] or 0
         total_output += r["total_output_tokens"] or 0
@@ -78,7 +77,7 @@ def generate_invoice(db_path: Path = DB_PATH, project: str = None,
             "project": r["project_name"] or "unknown",
             "branch": r["git_branch"] or "",
             "model": r["model"] or "unknown",
-            "date": (r["last_timestamp"] or "")[:10],
+            "date": to_local(r["last_timestamp"], "%Y-%m-%d"),
             "turns": r["turn_count"] or 0,
             "input": r["total_input_tokens"] or 0,
             "output": r["total_output_tokens"] or 0,

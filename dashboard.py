@@ -21,6 +21,12 @@ from config import (
     ACTIVE_USER,
     AUTH_SECRET_FILE,
     calc_cost,
+    is_priced_model,
+    get_pricing_for_model,
+    to_local,
+    sum_cost,
+    PRICING_SOURCE,
+    PRICING_CHECKED,
 )
 
 
@@ -97,12 +103,13 @@ def get_dashboard_data(db_path=DB_PATH):
     # ── Daily per-model, ALL history (client filters by range) ────────────────
     daily_rows = conn.execute("""
         SELECT
-            substr(timestamp, 1, 10)   as day,
+            date(timestamp, 'localtime')   as day,
             COALESCE(model, 'unknown') as model,
             SUM(input_tokens)          as input,
             SUM(output_tokens)         as output,
             SUM(cache_read_tokens)     as cache_read,
             SUM(cache_creation_tokens) as cache_creation,
+            SUM(COALESCE(cache_creation_1h_tokens, 0)) as cache_creation_1h,
             COUNT(*)                   as turns
         FROM turns
         GROUP BY day, model
@@ -116,6 +123,7 @@ def get_dashboard_data(db_path=DB_PATH):
         "output":         r["output"] or 0,
         "cache_read":     r["cache_read"] or 0,
         "cache_creation": r["cache_creation"] or 0,
+        "cache_creation_1h": r["cache_creation_1h"] or 0,
         "turns":          r["turns"] or 0,
     } for r in daily_rows]
 
@@ -129,6 +137,9 @@ def get_dashboard_data(db_path=DB_PATH):
         ORDER BY last_timestamp DESC
     """).fetchall()
 
+    from costs import group_sessions, session_cost_map
+    session_costs = session_cost_map(conn)
+
     sessions_all = []
     for r in session_rows:
         try:
@@ -141,8 +152,8 @@ def get_dashboard_data(db_path=DB_PATH):
             "session_id":    r["session_id"][:8],
             "project":       r["project_name"] or "unknown",
             "branch":        r["git_branch"] or "",
-            "last":          (r["last_timestamp"] or "")[:16].replace("T", " "),
-            "last_date":     (r["last_timestamp"] or "")[:10],
+            "last":          to_local(r["last_timestamp"]),
+            "last_date":     to_local(r["last_timestamp"], "%Y-%m-%d"),
             "duration_min":  duration_min,
             "model":         r["model"] or "unknown",
             "turns":         r["turn_count"] or 0,
@@ -150,6 +161,8 @@ def get_dashboard_data(db_path=DB_PATH):
             "output":        r["total_output_tokens"] or 0,
             "cache_read":    r["total_cache_read"] or 0,
             "cache_creation": r["total_cache_creation"] or 0,
+            # Priced turn by turn, so sessions that mix models are right.
+            "cost":          round(session_costs.get(r["session_id"], 0.0), 6),
         })
 
     # ── Burn rate: tokens in the last 15 minutes ─────────────────────────────
@@ -163,7 +176,7 @@ def get_dashboard_data(db_path=DB_PATH):
     # ── Hourly activity for the last 48 hours (client filters by model) ───────
     hourly_rows = conn.execute("""
         SELECT
-            substr(timestamp, 1, 13)   as hour,
+            strftime('%Y-%m-%dT%H', timestamp, 'localtime')   as hour,
             COALESCE(model, 'unknown') as model,
             SUM(input_tokens)          as input,
             SUM(output_tokens)         as output,
@@ -181,7 +194,7 @@ def get_dashboard_data(db_path=DB_PATH):
 
     # ── All-time peak day ─────────────────────────────────────────────────────
     peak_row = conn.execute("""
-        SELECT substr(timestamp, 1, 10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                SUM(input_tokens + output_tokens) as total
         FROM turns GROUP BY day ORDER BY total DESC LIMIT 1
     """).fetchone()
@@ -191,7 +204,7 @@ def get_dashboard_data(db_path=DB_PATH):
     tool_rows = conn.execute("""
         SELECT
             tool_name,
-            substr(timestamp, 1, 10)   as day,
+            date(timestamp, 'localtime')   as day,
             COALESCE(model, 'unknown') as model,
             COUNT(*)                   as count
         FROM turns
@@ -221,7 +234,7 @@ def get_dashboard_data(db_path=DB_PATH):
             if sid not in session_turns_map:
                 session_turns_map[sid] = []
             session_turns_map[sid].append({
-                "ts": (tr["timestamp"] or "")[:19].replace("T", " "),
+                "ts": to_local(tr["timestamp"], "%Y-%m-%d %H:%M:%S"),
                 "model": tr["model"] or "unknown",
                 "input": tr["input_tokens"] or 0,
                 "output": tr["output_tokens"] or 0,
@@ -231,23 +244,9 @@ def get_dashboard_data(db_path=DB_PATH):
             })
 
     # ── Git branch usage breakdown ────────────────────────────────────────────
-    branch_rows = conn.execute("""
-        SELECT COALESCE(git_branch, '(none)') as branch,
-               SUM(total_input_tokens) as inp,
-               SUM(total_output_tokens) as out,
-               SUM(total_cache_read) as cr,
-               SUM(total_cache_creation) as cc,
-               SUM(turn_count) as turns,
-               COUNT(*) as sessions
-        FROM sessions
-        GROUP BY branch
-        ORDER BY inp + out DESC
-        LIMIT 20
-    """).fetchall()
     branches = []
-    for r in branch_rows:
-        cost = calc_cost("default", r["inp"] or 0, r["out"] or 0,
-                         r["cr"] or 0, r["cc"] or 0)
+    for r in group_sessions(conn, "COALESCE(NULLIF(git_branch, ''), '(none)')", cost_map=session_costs, label="branch")[:20]:
+        cost = r["cost"]
         branches.append({
             "branch": r["branch"], "input": r["inp"] or 0,
             "output": r["out"] or 0, "turns": r["turns"] or 0,
@@ -272,11 +271,12 @@ def get_dashboard_data(db_path=DB_PATH):
     # ── Cost forecast ─────────────────────────────────────────────────────────
     today_str = datetime.now().strftime("%Y-%m-%d")
     now = datetime.now()
-    today_total_row = conn.execute("""
-        SELECT SUM(input_tokens) as inp, SUM(output_tokens) as out,
-               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-        FROM turns WHERE substr(timestamp, 1, 10) = ?
-    """, (today_str,)).fetchone()
+    today_model_rows = conn.execute("""
+        SELECT model, SUM(input_tokens) as inp, SUM(output_tokens) as out,
+               SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
+               SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
+        FROM turns WHERE date(timestamp, 'localtime') = ? GROUP BY model
+    """, (today_str,)).fetchall()
 
     cut2h = (datetime.utcnow() - timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%S')
     burn_2h_row = conn.execute(
@@ -284,11 +284,9 @@ def get_dashboard_data(db_path=DB_PATH):
         (cut2h,)
     ).fetchone()
 
-    today_inp = today_total_row["inp"] or 0
-    today_out = today_total_row["out"] or 0
-    today_cr = today_total_row["cr"] or 0
-    today_cc = today_total_row["cc"] or 0
-    today_cost = calc_cost("default", today_inp, today_out, today_cr, today_cc)
+    today_inp = sum(r["inp"] or 0 for r in today_model_rows)
+    today_out = sum(r["out"] or 0 for r in today_model_rows)
+    today_cost = sum_cost(today_model_rows)
     today_tokens = today_inp + today_out
     burn_pm = (burn_2h_row["t"] or 0) / 120
     cpt = today_cost / max(today_tokens, 1)
@@ -307,7 +305,7 @@ def get_dashboard_data(db_path=DB_PATH):
 
     # ── Heatmap data (365 days) ──────────────────────────────────────────────
     heatmap_rows = conn.execute("""
-        SELECT substr(timestamp, 1, 10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                SUM(input_tokens + output_tokens) as tokens,
                COUNT(*) as turns
         FROM turns
@@ -347,6 +345,12 @@ def get_dashboard_data(db_path=DB_PATH):
         "peak_day":         peak_day,
         "daily_limit_usd":  DAILY_LIMIT_USD,
         "pricing":          dict(PRICING),
+        # Resolved price row per model actually seen, so the browser uses the
+        # same lookup as the CLI (dated ids, [1m] tags, family fallback).
+        "model_pricing":    {m: {**get_pricing_for_model(m), "priced": is_priced_model(m)}
+                             for m in all_models},
+        "pricing_source":   PRICING_SOURCE,
+        "pricing_checked":  PRICING_CHECKED,
         "refresh_ms":       SCAN_INTERVAL_SECS * 1000,
         "ui_limits": {
             "sessions_table":  20,
@@ -901,7 +905,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>). Pricing is loaded from <code>config.py</code> — edit it there when rates change. Only models with an explicit entry in the pricing table are included in cost calculations. Actual costs for Max/Pro subscribers differ from API pricing.</p>
+    <p>Costs are estimates at Anthropic's standard API list prices (<a href="https://platform.claude.com/docs/en/about-claude/pricing" target="_blank" rel="noopener">pricing page</a>), set in <code>config.py</code>. Batch, fast mode, US-only inference and web search fees are not included. If you use Claude Code on a Pro, Max or Team plan you are not billed per token, so these figures show what the same usage would cost on the API. Days and times are in this computer's local time zone. Models with no known price show n/a.</p>
     <p>
       GitHub: <a href="https://github.com/DEADSERPENT/claude-usage" target="_blank">https://github.com/DEADSERPENT/claude-usage</a>
       &nbsp;&middot;&nbsp;
@@ -1043,39 +1047,43 @@ function renderSystemPanel(data) {
 }
 
 // ── Pricing (served from config.py — no hardcoded values here) ─────────────
+function modelPricing(model) {
+  // Price rows are resolved on the server with the same lookup the CLI uses.
+  const mp = rawData && rawData.model_pricing;
+  return (mp && model && mp[model]) || null;
+}
+
 function isBillable(model) {
-  // A model is billable if it has an explicit entry in the server-supplied
-  // pricing table (excludes the 'default' fallback key).
-  if (!model || !rawData || !rawData.pricing) return false;
-  const p = rawData.pricing;
-  if (p[model]) return true;
-  return Object.keys(p).some(k => k !== 'default' && model.startsWith(k));
+  // True when the model maps to a real Claude price (not just the fallback).
+  const p = modelPricing(model);
+  return !!(p && p.priced);
 }
 
 function getPricing(model) {
-  const pricing = rawData && rawData.pricing;
-  if (!pricing || !model) return null;
-  if (pricing[model]) return pricing[model];
-  for (const key of Object.keys(pricing)) {
-    if (key !== 'default' && model.startsWith(key)) return pricing[key];
-  }
-  const m = model.toLowerCase();
-  if (m.includes('opus'))   return pricing['claude-opus-4-6']   || pricing['default'];
-  if (m.includes('sonnet')) return pricing['claude-sonnet-4-6'] || pricing['default'];
-  if (m.includes('haiku'))  return pricing['claude-haiku-4-5']  || pricing['default'];
-  return pricing['default'] || null;
+  return modelPricing(model);
 }
 
-function calcCost(model, inp, out, cacheRead, cacheCreation) {
+function calcCost(model, inp, out, cacheRead, cacheCreation, cacheCreation1h) {
   if (!isBillable(model)) return 0;
   const p = getPricing(model);
   if (!p) return 0;
+  const cc1h = Math.min(cacheCreation1h || 0, cacheCreation || 0);
+  const cc5m = (cacheCreation || 0) - cc1h;
+  const write1h = p.cache_write_1h != null ? p.cache_write_1h : p.input * 2;
   return (
-    inp           * p.input       / 1e6 +
-    out           * p.output      / 1e6 +
-    cacheRead     * p.cache_read  / 1e6 +
-    cacheCreation * p.cache_write / 1e6
+    (inp || 0)       * p.input       / 1e6 +
+    (out || 0)       * p.output      / 1e6 +
+    (cacheRead || 0) * p.cache_read  / 1e6 +
+    cc5m             * p.cache_write / 1e6 +
+    cc1h             * write1h       / 1e6
   );
+}
+
+function sessionCost(s) {
+  // The server prices each session turn by turn; fall back to the session's
+  // last model only for data from an older server.
+  if (s.cost != null) return s.cost;
+  return calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
 }
 
 // ── Formatting ─────────────────────────────────────────────────────────────
@@ -1261,8 +1269,8 @@ function sortSessions(sessions) {
   return [...sessions].sort((a, b) => {
     let va, vb;
     if (key === 'cost') {
-      va = calcCost(a.model, a.input, a.output, a.cache_read, a.cache_creation);
-      vb = calcCost(b.model, b.input, b.output, b.cache_read, b.cache_creation);
+      va = sessionCost(a);
+      vb = sessionCost(b);
     } else {
       va = a[key]; vb = b[key];
     }
@@ -1286,7 +1294,7 @@ function exportCSV() {
   const rows = _lastFilteredSessions.map(s => [
     s.session_id, s.project, s.branch, s.last, s.duration_min, s.model,
     s.turns, s.input, s.output, s.cache_read, s.cache_creation,
-    calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation).toFixed(6)
+    sessionCost(s).toFixed(6)
   ]);
   const csv = [headers.join(','), ...rows.map(r => r.map(v => '"' + String(v).replace(/"/g, '""') + '"').join(','))].join('\n');
   downloadFile('claude_usage_sessions.csv', csv, 'text/csv');
@@ -1295,7 +1303,7 @@ function exportCSV() {
 function exportJSON() {
   if (!_lastFilteredSessions.length) return;
   const data = _lastFilteredSessions.map(s => ({
-    ...s, est_cost: calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation)
+    ...s, est_cost: sessionCost(s)
   }));
   downloadFile('claude_usage_sessions.json', JSON.stringify(data, null, 2), 'application/json');
 }
@@ -1311,12 +1319,12 @@ function exportModelCSV() {
   );
   const modelMap = {};
   for (const r of filtered) {
-    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0 };
+    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, cache_creation_1h: 0, turns: 0 };
     const m = modelMap[r.model];
-    m.input += r.input; m.output += r.output; m.cache_read += r.cache_read; m.cache_creation += r.cache_creation; m.turns += r.turns;
+    m.input += r.input; m.output += r.output; m.cache_read += r.cache_read; m.cache_creation += r.cache_creation; m.cache_creation_1h += r.cache_creation_1h || 0; m.turns += r.turns;
   }
   for (const m of Object.values(modelMap)) {
-    const cost = calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation);
+    const cost = calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation, m.cache_creation_1h);
     lines.push([m.model, m.turns, m.input, m.output, m.cache_read, m.cache_creation, cost.toFixed(6)].join(','));
   }
   downloadFile('claude_usage_by_model.csv', lines.join('\n'), 'text/csv');
@@ -1368,7 +1376,7 @@ function applyFilter() {
   const dailyCostMap = {};
   for (const r of filteredDaily) {
     dailyCostMap[r.day] = (dailyCostMap[r.day] || 0) +
-      calcCost(r.model, r.input, r.output, r.cache_read, r.cache_creation);
+      calcCost(r.model, r.input, r.output, r.cache_read, r.cache_creation, r.cache_creation_1h);
   }
   const dailyCost = Object.entries(dailyCostMap)
     .sort(([a], [b]) => a.localeCompare(b))
@@ -1377,10 +1385,11 @@ function applyFilter() {
   // ── By model (from daily data, no project filter) ─────────────────────────
   const modelMap = {};
   for (const r of filteredDaily) {
-    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0 };
+    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, cache_creation_1h: 0, turns: 0, sessions: 0 };
     const m = modelMap[r.model];
     m.input += r.input; m.output += r.output;
     m.cache_read += r.cache_read; m.cache_creation += r.cache_creation;
+    m.cache_creation_1h += r.cache_creation_1h || 0;
     m.turns += r.turns;
   }
 
@@ -1445,7 +1454,7 @@ function applyFilter() {
     output:         byModel.reduce((s, m) => s + m.output, 0),
     cache_read:     byModel.reduce((s, m) => s + m.cache_read, 0),
     cache_creation: byModel.reduce((s, m) => s + m.cache_creation, 0),
-    cost:           byModel.reduce((s, m) => s + calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation), 0),
+    cost:           byModel.reduce((s, m) => s + calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation, m.cache_creation_1h), 0),
   };
 
   const modeLabel = chartMode === 'cost' ? 'Daily Cost' : 'Daily Token Usage';
@@ -1732,8 +1741,8 @@ function renderHourlyChart(byHour) {
 function renderSessionsTable(sessions) {
   const turnsMap = rawData.session_turns || {};
   document.getElementById('sessions-body').innerHTML = sessions.map((s, idx) => {
-    const cost = calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
-    const costCell = isBillable(s.model)
+    const cost = sessionCost(s);
+    const costCell = (s.cost != null || isBillable(s.model))
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
     const branchCell = s.branch
@@ -1778,7 +1787,7 @@ function toggleSessionExpand(row, idx) {
 
 function renderModelCostTable(byModel) {
   document.getElementById('model-cost-body').innerHTML = byModel.map(m => {
-    const cost = calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation);
+    const cost = calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation, m.cache_creation_1h);
     const costCell = isBillable(m.model)
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
@@ -2428,15 +2437,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 rows = conn.execute("""
                     SELECT COALESCE(model, 'unknown') as model,
                            SUM(input_tokens) as inp, SUM(output_tokens) as out,
-                           SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-                    FROM turns WHERE substr(timestamp, 1, 10) >= ? GROUP BY model
+                           SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc, SUM(COALESCE(cache_creation_1h_tokens, 0)) as cc1h
+                    FROM turns WHERE date(timestamp, 'localtime') >= ? GROUP BY model
                 """, (cutoff,)).fetchall()
                 conn.close()
                 actual_total = simulated_total = 0
                 by_model = []
                 for r in rows:
-                    actual = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
-                    simulated = calc_cost_with_pricing(custom_pricing, r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
+                    actual = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
+                    simulated = calc_cost_with_pricing(custom_pricing, r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
                     actual_total += actual; simulated_total += simulated
                     by_model.append({"model": r["model"], "actual": round(actual, 6), "simulated": round(simulated, 6), "delta": round(simulated - actual, 6)})
                 self._send_json({"actual_total": round(actual_total, 4), "simulated_total": round(simulated_total, 4), "savings": round(actual_total - simulated_total, 4), "by_model": by_model})
