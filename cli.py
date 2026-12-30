@@ -328,8 +328,20 @@ def cmd_live():
             return f'  {bar}'
         return '  ' + '-' * W
 
+    from scanner import scan as _scan
+    last_scan = 0.0
+
     try:
         while True:
+            # Read new transcript lines so the view is actually live, not
+            # only up to date when the dashboard or daemon happens to run.
+            if time.time() - last_scan >= SCAN_INTERVAL_SECS:
+                try:
+                    _scan(verbose=False)
+                except Exception:
+                    pass
+                last_scan = time.time()
+
             if not DB_PATH.exists():
                 print(f"{CLEAR}  Database not found. Run: python cli.py scan")
                 time.sleep(3)
@@ -432,7 +444,8 @@ def cmd_live():
                 print()
 
             print(sep())
-            print(f"  {DIM}Refreshing every 2s  |  Ctrl+C to stop{RST}")
+            print(f"  {DIM}Refreshing every 2s, reading new transcripts every "
+                  f"{SCAN_INTERVAL_SECS}s  |  Ctrl+C to stop{RST}")
 
             time.sleep(2)
 

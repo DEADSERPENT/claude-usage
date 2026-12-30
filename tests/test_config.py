@@ -172,3 +172,18 @@ class TestLocalTime:
         finally:
             monkeypatch.delenv("TZ")
             time.tzset()
+
+
+class TestUpdaterVersion:
+    def test_numeric_compare(self):
+        from updater import is_newer
+        assert is_newer("1.0.10", "1.0.9")
+        assert not is_newer("1.0.2", "1.0.10")
+        assert not is_newer("v1.0.3", "1.0.3")
+
+    def test_version_matches_pyproject(self):
+        import re
+        from pathlib import Path
+        from updater import CURRENT_VERSION
+        text = (Path(__file__).parent.parent / "pyproject.toml").read_text()
+        assert re.search(r'^version = "([^"]+)"', text, re.M).group(1) == CURRENT_VERSION

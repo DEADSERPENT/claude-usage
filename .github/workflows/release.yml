@@ -34,6 +34,18 @@ jobs:
       with:
         python-version: '3.11'
 
+    - name: Check version matches tag
+      shell: bash
+      run: |
+        TAG="${GITHUB_REF_NAME#v}"
+        CODE=$(python -c "import updater; print(updater.CURRENT_VERSION)")
+        PROJ=$(python -c "import re; print(re.search(r'^version = \"([^\"]+)\"', open('pyproject.toml').read(), re.M).group(1))")
+        echo "tag=$TAG updater=$CODE pyproject=$PROJ"
+        if [ "$TAG" != "$CODE" ] || [ "$TAG" != "$PROJ" ]; then
+          echo "::error::Version mismatch: update updater.CURRENT_VERSION and pyproject.toml to $TAG"
+          exit 1
+        fi
+
     - name: Install Dependencies
       run: |
         python -m pip install --upgrade pip

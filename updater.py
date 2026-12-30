@@ -18,8 +18,24 @@ import sys
 import os
 import platform
 
-# IMPORTANT: Update this whenever you push a new release
-CURRENT_VERSION = "1.0.1"
+# IMPORTANT: keep this equal to the release tag (without the "v") and to the
+# version in pyproject.toml.  The release workflow refuses to build a tag
+# that does not match.  v1.0.2 was built while this still said 1.0.1, so
+# that binary always saw itself as out of date.
+CURRENT_VERSION = "1.0.3"
+
+
+def _version_tuple(v: str) -> tuple:
+    """'1.0.10' -> (1, 0, 10), so versions compare as numbers, not strings."""
+    parts = []
+    for p in v.strip().lstrip("vV").split("."):
+        digits = "".join(ch for ch in p if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+def is_newer(latest: str, current: str = None) -> bool:
+    return _version_tuple(latest) > _version_tuple(current or CURRENT_VERSION)
 GITHUB_REPO = "DEADSERPENT/claude-usage"
 
 
@@ -33,7 +49,7 @@ def check_for_updates():
 
         latest_version = data["tag_name"].lstrip('v')
 
-        if latest_version > CURRENT_VERSION:
+        if is_newer(latest_version):
             print(f"\n[!] New version v{latest_version} available! (Current: v{CURRENT_VERSION})")
             print("Downloading update...")
             download_and_update(data)
