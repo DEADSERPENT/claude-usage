@@ -50,7 +50,7 @@ def analyze_cache_thrashing(db_path: Path = DB_PATH, days: int = 30) -> list[dic
                SUM(input_tokens) as total_inp,
                COUNT(*) as turn_count
         FROM turns
-        WHERE substr(timestamp, 1, 10) >= ?
+        WHERE date(timestamp, 'localtime') >= ?
         GROUP BY session_id
         HAVING total_cc > 0
         ORDER BY total_cc DESC
@@ -130,18 +130,18 @@ def analyze(db_path: Path = DB_PATH, days: int = 30) -> dict:
                COUNT(*) as turns,
                COUNT(DISTINCT session_id) as sessions
         FROM turns
-        WHERE substr(timestamp, 1, 10) >= ?
+        WHERE date(timestamp, 'localtime') >= ?
         GROUP BY model
         ORDER BY inp + out DESC
     """, (cutoff,)).fetchall()
 
     # Hourly distribution for peak-hour analysis
     hourly_rows = conn.execute("""
-        SELECT CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
+        SELECT CAST(strftime('%H', timestamp, 'localtime') AS INTEGER) as hour,
                SUM(input_tokens + output_tokens) as tokens,
                COUNT(*) as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) >= ?
+        WHERE date(timestamp, 'localtime') >= ?
         GROUP BY hour ORDER BY hour
     """, (cutoff,)).fetchall()
 
@@ -152,7 +152,7 @@ def analyze(db_path: Path = DB_PATH, days: int = 30) -> dict:
                total_cache_read as cr, total_cache_creation as cc,
                model
         FROM sessions
-        WHERE last_timestamp >= ?
+        WHERE date(last_timestamp, 'localtime') >= ?
         ORDER BY last_timestamp DESC
     """, (cutoff,)).fetchall()
 
@@ -163,7 +163,7 @@ def analyze(db_path: Path = DB_PATH, days: int = 30) -> dict:
                SUM(cache_creation_tokens) as cc,
                SUM(input_tokens) as inp
         FROM turns
-        WHERE substr(timestamp, 1, 10) >= ?
+        WHERE date(timestamp, 'localtime') >= ?
         GROUP BY model
     """, (cutoff,)).fetchall()
 
@@ -174,7 +174,7 @@ def analyze(db_path: Path = DB_PATH, days: int = 30) -> dict:
                COUNT(*) as count,
                AVG(input_tokens + output_tokens) as avg_tokens
         FROM turns
-        WHERE tool_name IS NOT NULL AND substr(timestamp, 1, 10) >= ?
+        WHERE tool_name IS NOT NULL AND date(timestamp, 'localtime') >= ?
         GROUP BY tool_name
         ORDER BY tokens DESC
         LIMIT 10
@@ -186,7 +186,7 @@ def analyze(db_path: Path = DB_PATH, days: int = 30) -> dict:
                SUM(cache_read_tokens) as total_read,
                COUNT(*) as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) >= ?
+        WHERE date(timestamp, 'localtime') >= ?
           AND cache_creation_tokens > 0
         GROUP BY session_id
         HAVING total_create > total_read * 3

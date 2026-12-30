@@ -57,7 +57,7 @@ def _today_stats(db_path: Path) -> dict:
                SUM(cache_creation_tokens) as cc,
                COUNT(*)                   as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY model
     """, (today,)).fetchall()
     conn.close()

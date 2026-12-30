@@ -157,3 +157,18 @@ class TestOneHourCache:
         custom = {"claude-sonnet-4-6": {"input": 1, "output": 1, "cache_read": 0, "cache_write": 0}}
         assert calc_cost_with_pricing(custom, "claude-sonnet-4-6-20260101",
                                       1_000_000, 0, 0, 0) == pytest.approx(1.0)
+
+
+class TestLocalTime:
+    def test_to_local_converts_utc(self, monkeypatch):
+        import time
+        from config import to_local
+        monkeypatch.setenv("TZ", "Asia/Kolkata")
+        time.tzset()
+        try:
+            assert to_local("2026-06-01T20:00:00.000Z") == "2026-06-02 01:30"
+            assert to_local("2026-06-01T20:00:00", "%Y-%m-%d") == "2026-06-02"
+            assert to_local(None) == ""
+        finally:
+            monkeypatch.delenv("TZ")
+            time.tzset()

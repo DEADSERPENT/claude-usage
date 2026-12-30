@@ -66,7 +66,7 @@ def _get_today_cost(db_path: Path = DB_PATH) -> float:
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY model
     """, (today_str,)).fetchall()
     conn.close()

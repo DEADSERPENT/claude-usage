@@ -27,21 +27,21 @@ def _query_today_by_model(conn, today_str: str) -> list:
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
                COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
-        FROM turns WHERE substr(timestamp, 1, 10) = ?
+        FROM turns WHERE date(timestamp, 'localtime') = ?
         GROUP BY model
     """, (today_str,)).fetchall()
 
 
 def _query_baseline(conn, window_start: str, today_str: str) -> list:
     return conn.execute("""
-        SELECT substr(timestamp, 1, 10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
                SUM(input_tokens + output_tokens) as total_tokens,
                COUNT(*) as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) >= ? AND substr(timestamp, 1, 10) < ?
+        WHERE date(timestamp, 'localtime') >= ? AND date(timestamp, 'localtime') < ?
         GROUP BY day, model ORDER BY day
     """, (window_start, today_str)).fetchall()
 
@@ -58,7 +58,7 @@ def _query_top_sessions(conn, today_str: str, limit: int = 5) -> list:
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
                COUNT(*) as turns
         FROM turns t
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY session_id
         ORDER BY inp + out DESC
         LIMIT ?
@@ -68,12 +68,12 @@ def _query_top_sessions(conn, today_str: str, limit: int = 5) -> list:
 def _query_hour_of_day(conn, today_str: str) -> dict:
     """Get current hour's spend and the hour with peak spend today."""
     rows = conn.execute("""
-        SELECT CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
+        SELECT CAST(strftime('%H', timestamp, 'localtime') AS INTEGER) as hour,
                COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY hour, model ORDER BY hour
     """, (today_str,)).fetchall()
 

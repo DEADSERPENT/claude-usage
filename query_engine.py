@@ -26,7 +26,7 @@ import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
 
-from config import DB_PATH, calc_cost
+from config import DB_PATH, calc_cost, to_local
 
 
 def _parse_number(val: str) -> float:
@@ -136,7 +136,7 @@ def _evaluate_condition(row: dict, cond: dict) -> bool:
     elif field == "session":
         actual = row.get("session_id", "") or ""
     elif field == "date":
-        actual = (row.get("last_timestamp", "") or "")[:10]
+        actual = to_local(row.get("last_timestamp"), "%Y-%m-%d")
     elif field == "user":
         actual = row.get("user_id", "default") or "default"
     elif field == "duration":
@@ -222,7 +222,7 @@ def _compile_condition_sql(cond: dict) -> tuple[str, list] | None:
     elif field == "session":
         expr = "COALESCE(session_id, '')"
     elif field == "date":
-        expr = "substr(COALESCE(last_timestamp, ''), 1, 10)"
+        expr = "COALESCE(date(last_timestamp, 'localtime'), '')"
     elif field == "user":
         expr = "COALESCE(user_id, 'default')"
     else:

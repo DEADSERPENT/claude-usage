@@ -248,7 +248,7 @@ class APIHandler(BaseHTTPRequestHandler):
                    SUM(input_tokens) as inp, SUM(output_tokens) as out,
                    SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
                    COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
-            FROM turns WHERE substr(timestamp, 1, 10) = ?
+            FROM turns WHERE date(timestamp, 'localtime') = ?
             GROUP BY model ORDER BY inp + out DESC
         """, (today_str,)).fetchall()
         conn.close()
@@ -307,11 +307,11 @@ class APIHandler(BaseHTTPRequestHandler):
         cutoff = (date.today() - timedelta(days=days)).isoformat()
 
         rows = conn.execute("""
-            SELECT substr(timestamp, 1, 10) as day,
+            SELECT date(timestamp, 'localtime') as day,
                    SUM(input_tokens) as inp, SUM(output_tokens) as out,
                    SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
                    COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
-            FROM turns WHERE substr(timestamp, 1, 10) >= ?
+            FROM turns WHERE date(timestamp, 'localtime') >= ?
             GROUP BY day ORDER BY day
         """, (cutoff,)).fetchall()
         conn.close()
@@ -445,7 +445,7 @@ class APIHandler(BaseHTTPRequestHandler):
                    SUM(input_tokens) as inp, SUM(output_tokens) as out,
                    SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
                    COUNT(*) as turns
-            FROM turns WHERE substr(timestamp, 1, 10) >= ?
+            FROM turns WHERE date(timestamp, 'localtime') >= ?
             GROUP BY model ORDER BY inp + out DESC
         """, (cutoff,)).fetchall()
         conn.close()
@@ -477,7 +477,7 @@ class APIHandler(BaseHTTPRequestHandler):
         today_row = conn.execute("""
             SELECT SUM(input_tokens) as inp, SUM(output_tokens) as out,
                    SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-            FROM turns WHERE substr(timestamp, 1, 10) = ?
+            FROM turns WHERE date(timestamp, 'localtime') = ?
         """, (today_str,)).fetchone()
 
         # 2h burn rate
@@ -580,7 +580,7 @@ class APIHandler(BaseHTTPRequestHandler):
                    SUM(s.turn_count) as turns,
                    COUNT(*) as sessions
             FROM sessions s
-            WHERE s.last_timestamp >= ?
+            WHERE date(s.last_timestamp, 'localtime') >= ?
             GROUP BY branch
             ORDER BY inp + out DESC
         """, (cutoff,)).fetchall()
@@ -774,7 +774,7 @@ class APIHandler(BaseHTTPRequestHandler):
         if not conn:
             return self._send_error("Database not found", 404)
         rows = conn.execute("""
-            SELECT substr(timestamp, 1, 10) as day,
+            SELECT date(timestamp, 'localtime') as day,
                    SUM(input_tokens + output_tokens) as tokens,
                    COUNT(*) as turns
             FROM turns
@@ -885,7 +885,7 @@ class APIHandler(BaseHTTPRequestHandler):
             SELECT COALESCE(model, 'unknown') as model,
                    SUM(input_tokens) as inp, SUM(output_tokens) as out,
                    SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-            FROM turns WHERE substr(timestamp, 1, 10) >= ?
+            FROM turns WHERE date(timestamp, 'localtime') >= ?
             GROUP BY model
         """, (cutoff,)).fetchall()
         conn.close()

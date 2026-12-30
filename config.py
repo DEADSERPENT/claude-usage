@@ -252,3 +252,26 @@ def calc_cost_with_pricing(
     """Calculate cost with custom pricing (for what-if simulator)."""
     p, _ = _lookup(pricing_override, model)
     return _cost_from_row(p or {}, inp, out, cache_read, cache_creation, cache_creation_1h)
+
+
+# ── Time zones ────────────────────────────────────────────────────────────────
+# Claude Code writes timestamps in UTC ("2026-06-01T18:30:00.000Z").  Every
+# "today", daily bucket and displayed time uses the local time zone of the
+# machine running this tool (SQLite: date(timestamp, 'localtime')).
+
+def to_local(ts: str | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
+    """Format a stored UTC timestamp in local time ("" when missing/invalid)."""
+    from datetime import datetime, timezone
+    if not ts:
+        return ""
+    try:
+        s = ts.strip().replace("Z", "+00:00").replace(" ", "T", 1)
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        try:
+            dt = datetime.fromisoformat(s[:19])
+        except ValueError:
+            return ts[:len(fmt) + 2]
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone().strftime(fmt)

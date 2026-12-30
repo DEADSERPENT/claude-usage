@@ -282,7 +282,7 @@ def rollup_old_data(db_path=DB_PATH, retention_days: int = 90):
 
     # Aggregate old turns into daily_rollups
     rows = conn.execute("""
-        SELECT substr(timestamp, 1, 10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                COALESCE(model, 'unknown') as model,
                COALESCE(
                    (SELECT project_name FROM sessions WHERE session_id = t.session_id),
@@ -295,7 +295,7 @@ def rollup_old_data(db_path=DB_PATH, retention_days: int = 90):
                COUNT(*) as turn_count,
                COUNT(DISTINCT session_id) as session_count
         FROM turns t
-        WHERE substr(timestamp, 1, 10) < ?
+        WHERE date(timestamp, 'localtime') < ?
         GROUP BY day, model, project_name
     """, (cutoff,)).fetchall()
 
@@ -313,7 +313,7 @@ def rollup_old_data(db_path=DB_PATH, retention_days: int = 90):
 
     # Delete old turns
     deleted = conn.execute(
-        "DELETE FROM turns WHERE substr(timestamp, 1, 10) < ?", (cutoff,)
+        "DELETE FROM turns WHERE date(timestamp, 'localtime') < ?", (cutoff,)
     ).rowcount
 
     if deleted > 0:

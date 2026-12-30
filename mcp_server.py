@@ -46,11 +46,11 @@ from pathlib import Path
 
 # ── Minimal bootstrap so this file is runnable standalone ────────────────────
 try:
-    from config import DB_PATH, calc_cost, DAILY_LIMIT_USD
+    from config import DB_PATH, calc_cost, DAILY_LIMIT_USD, to_local
 except ImportError:
     _HERE = Path(__file__).parent
     sys.path.insert(0, str(_HERE))
-    from config import DB_PATH, calc_cost, DAILY_LIMIT_USD
+    from config import DB_PATH, calc_cost, DAILY_LIMIT_USD, to_local
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -112,7 +112,7 @@ def tool_get_usage_today(_args: dict) -> str:
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
                COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
-        FROM turns WHERE substr(timestamp,1,10)=?
+        FROM turns WHERE date(timestamp, 'localtime')=?
         GROUP BY model ORDER BY inp+out DESC
     """, (today,)).fetchall()
     conn.close()
@@ -174,7 +174,7 @@ def tool_get_usage_stats(_args: dict) -> str:
 
     lines = [
         "Claude Usage — All-Time Statistics",
-        f"  Period:         {(row['first'] or '')[:10]}  →  {(row['last'] or '')[:10]}",
+        f"  Period:         {to_local(row['first'], '%Y-%m-%d')}  →  {to_local(row['last'], '%Y-%m-%d')}",
         f"  Sessions:       {row['sessions'] or 0:,}",
         f"  Turns:          {_fmt(row['turns'] or 0)}",
         f"  Input tokens:   {_fmt(row['inp'] or 0)}",
@@ -203,7 +203,7 @@ def tool_get_cost_forecast(_args: dict) -> str:
     today_row = conn.execute("""
         SELECT SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-        FROM turns WHERE substr(timestamp,1,10)=?
+        FROM turns WHERE date(timestamp, 'localtime')=?
     """, (today,)).fetchone()
 
     cut2h = (datetime.utcnow() - timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%S')
@@ -264,7 +264,7 @@ def tool_get_recent_sessions(args: dict) -> str:
                          r["total_output_tokens"] or 0,
                          r["total_cache_read"] or 0,
                          r["total_cache_creation"] or 0)
-        ts = (r["last_timestamp"] or "")[:16].replace("T", " ")
+        ts = to_local(r["last_timestamp"])
         lines.append(
             f"  {r['session_id'][:8]}  {(r['project_name'] or 'unknown'):<30}  "
             f"{ts}  turns={r['turn_count']:<4}  cost=${cost:.4f}"

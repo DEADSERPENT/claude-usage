@@ -138,7 +138,7 @@ def _load_data(db_path):
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
                COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
-        FROM turns WHERE substr(timestamp, 1, 10) = ?
+        FROM turns WHERE date(timestamp, 'localtime') = ?
         GROUP BY model ORDER BY inp + out DESC
     """, (today_str,)).fetchall()
 
@@ -151,9 +151,9 @@ def _load_data(db_path):
     """).fetchall()
 
     hourly = conn.execute("""
-        SELECT substr(timestamp, 12, 2) as hour,
+        SELECT strftime('%H', timestamp, 'localtime') as hour,
                SUM(input_tokens + output_tokens) as tokens
-        FROM turns WHERE substr(timestamp, 1, 10) = ?
+        FROM turns WHERE date(timestamp, 'localtime') = ?
         GROUP BY hour ORDER BY hour
     """, (today_str,)).fetchall()
 

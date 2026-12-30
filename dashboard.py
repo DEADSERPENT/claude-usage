@@ -21,6 +21,9 @@ from config import (
     ACTIVE_USER,
     AUTH_SECRET_FILE,
     calc_cost,
+    is_priced_model,
+    get_pricing_for_model,
+    to_local,
 )
 
 
@@ -97,7 +100,7 @@ def get_dashboard_data(db_path=DB_PATH):
     # ── Daily per-model, ALL history (client filters by range) ────────────────
     daily_rows = conn.execute("""
         SELECT
-            substr(timestamp, 1, 10)   as day,
+            date(timestamp, 'localtime')   as day,
             COALESCE(model, 'unknown') as model,
             SUM(input_tokens)          as input,
             SUM(output_tokens)         as output,
@@ -141,8 +144,8 @@ def get_dashboard_data(db_path=DB_PATH):
             "session_id":    r["session_id"][:8],
             "project":       r["project_name"] or "unknown",
             "branch":        r["git_branch"] or "",
-            "last":          (r["last_timestamp"] or "")[:16].replace("T", " "),
-            "last_date":     (r["last_timestamp"] or "")[:10],
+            "last":          to_local(r["last_timestamp"]),
+            "last_date":     to_local(r["last_timestamp"], "%Y-%m-%d"),
             "duration_min":  duration_min,
             "model":         r["model"] or "unknown",
             "turns":         r["turn_count"] or 0,
@@ -163,7 +166,7 @@ def get_dashboard_data(db_path=DB_PATH):
     # ── Hourly activity for the last 48 hours (client filters by model) ───────
     hourly_rows = conn.execute("""
         SELECT
-            substr(timestamp, 1, 13)   as hour,
+            strftime('%Y-%m-%dT%H', timestamp, 'localtime')   as hour,
             COALESCE(model, 'unknown') as model,
             SUM(input_tokens)          as input,
             SUM(output_tokens)         as output,
@@ -181,7 +184,7 @@ def get_dashboard_data(db_path=DB_PATH):
 
     # ── All-time peak day ─────────────────────────────────────────────────────
     peak_row = conn.execute("""
-        SELECT substr(timestamp, 1, 10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                SUM(input_tokens + output_tokens) as total
         FROM turns GROUP BY day ORDER BY total DESC LIMIT 1
     """).fetchone()
@@ -191,7 +194,7 @@ def get_dashboard_data(db_path=DB_PATH):
     tool_rows = conn.execute("""
         SELECT
             tool_name,
-            substr(timestamp, 1, 10)   as day,
+            date(timestamp, 'localtime')   as day,
             COALESCE(model, 'unknown') as model,
             COUNT(*)                   as count
         FROM turns
@@ -221,7 +224,7 @@ def get_dashboard_data(db_path=DB_PATH):
             if sid not in session_turns_map:
                 session_turns_map[sid] = []
             session_turns_map[sid].append({
-                "ts": (tr["timestamp"] or "")[:19].replace("T", " "),
+                "ts": to_local(tr["timestamp"], "%Y-%m-%d %H:%M:%S"),
                 "model": tr["model"] or "unknown",
                 "input": tr["input_tokens"] or 0,
                 "output": tr["output_tokens"] or 0,
@@ -275,7 +278,7 @@ def get_dashboard_data(db_path=DB_PATH):
     today_total_row = conn.execute("""
         SELECT SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-        FROM turns WHERE substr(timestamp, 1, 10) = ?
+        FROM turns WHERE date(timestamp, 'localtime') = ?
     """, (today_str,)).fetchone()
 
     cut2h = (datetime.utcnow() - timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%S')
@@ -307,7 +310,7 @@ def get_dashboard_data(db_path=DB_PATH):
 
     # ── Heatmap data (365 days) ──────────────────────────────────────────────
     heatmap_rows = conn.execute("""
-        SELECT substr(timestamp, 1, 10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                SUM(input_tokens + output_tokens) as tokens,
                COUNT(*) as turns
         FROM turns
@@ -2429,7 +2432,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     SELECT COALESCE(model, 'unknown') as model,
                            SUM(input_tokens) as inp, SUM(output_tokens) as out,
                            SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-                    FROM turns WHERE substr(timestamp, 1, 10) >= ? GROUP BY model
+                    FROM turns WHERE date(timestamp, 'localtime') >= ? GROUP BY model
                 """, (cutoff,)).fetchall()
                 conn.close()
                 actual_total = simulated_total = 0

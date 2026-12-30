@@ -10,7 +10,7 @@ import sqlite3
 from datetime import date, timedelta, datetime
 from pathlib import Path
 
-from config import DB_PATH, calc_cost, PRICING
+from config import DB_PATH, calc_cost, PRICING, to_local
 
 
 def generate_invoice(db_path: Path = DB_PATH, project: str = None,
@@ -37,7 +37,7 @@ def generate_invoice(db_path: Path = DB_PATH, project: str = None,
         query += " AND s.project_name LIKE ?"
         params.append(f"%{project}%")
     if date_from:
-        query += " AND s.last_timestamp >= ?"
+        query += " AND date(s.last_timestamp, 'localtime') >= ?"
         params.append(date_from)
     if date_to:
         query += " AND s.last_timestamp <= ?"
@@ -78,7 +78,7 @@ def generate_invoice(db_path: Path = DB_PATH, project: str = None,
             "project": r["project_name"] or "unknown",
             "branch": r["git_branch"] or "",
             "model": r["model"] or "unknown",
-            "date": (r["last_timestamp"] or "")[:10],
+            "date": to_local(r["last_timestamp"], "%Y-%m-%d"),
             "turns": r["turn_count"] or 0,
             "input": r["total_input_tokens"] or 0,
             "output": r["total_output_tokens"] or 0,

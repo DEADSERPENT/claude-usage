@@ -35,6 +35,7 @@ from config import (
     SCAN_INTERVAL_SECS,
     get_pricing_for_model,
     calc_cost as estimate_cost,
+    to_local,
 )
 
 
@@ -42,8 +43,8 @@ def get_pricing(model: str) -> dict:
     return get_pricing_for_model(model)
 
 
-def calc_cost(model, inp, out, cache_read, cache_creation):
-    return estimate_cost(model, inp, out, cache_read, cache_creation)
+def calc_cost(model, inp, out, cache_read, cache_creation, cache_creation_1h=0):
+    return estimate_cost(model, inp, out, cache_read, cache_creation, cache_creation_1h)
 
 def fmt(n):
     if n >= 1_000_000:
@@ -128,7 +129,7 @@ def cmd_today():
             SUM(cache_creation_tokens) as cc,
             COUNT(*)                   as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
         GROUP BY model
         ORDER BY inp + out DESC
     """, (today,)).fetchall()
@@ -136,7 +137,7 @@ def cmd_today():
     sessions = conn.execute("""
         SELECT COUNT(DISTINCT session_id) as cnt
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(timestamp, 'localtime') = ?
     """, (today,)).fetchone()
 
     print()
@@ -235,7 +236,7 @@ def cmd_stats():
             AVG(daily_cost) as avg_cost
         FROM (
             SELECT
-                substr(timestamp, 1, 10) as day,
+                date(timestamp, 'localtime') as day,
                 SUM(input_tokens) as daily_inp,
                 SUM(output_tokens) as daily_out,
                 0.0 as daily_cost
@@ -255,8 +256,8 @@ def cmd_stats():
     print("  Claude Code Usage - All-Time Statistics")
     hr("=")
 
-    first_date = (totals["first"] or "")[:10]
-    last_date = (totals["last"] or "")[:10]
+    first_date = to_local(totals["first"], "%Y-%m-%d")
+    last_date = to_local(totals["last"], "%Y-%m-%d")
     print(f"  Period:           {first_date} to {last_date}")
     print(f"  Total sessions:   {totals['sessions'] or 0:,}")
     print(f"  Total turns:      {fmt(totals['turns'] or 0)}")
@@ -326,7 +327,7 @@ def cmd_live():
                        SUM(input_tokens) as inp, SUM(output_tokens) as out,
                        SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc,
                        COUNT(*) as turns, COUNT(DISTINCT session_id) as sessions
-                FROM turns WHERE substr(timestamp,1,10)=?
+                FROM turns WHERE date(timestamp, 'localtime')=?
                 GROUP BY model ORDER BY inp+out DESC
             """, (today_str,)).fetchall()
 
@@ -345,7 +346,7 @@ def cmd_live():
             try:
                 anomaly_count = conn.execute("""
                     SELECT COUNT(*) as cnt FROM anomalies
-                    WHERE substr(detected_at, 1, 10) = ? AND acknowledged = 0
+                    WHERE date(detected_at, 'localtime') = ? AND acknowledged = 0
                 """, (today_str,)).fetchone()["cnt"]
             except Exception:
                 pass
@@ -395,7 +396,7 @@ def cmd_live():
             print()
 
             if last:
-                ts    = last['timestamp'][:19].replace('T', ' ')
+                ts    = to_local(last['timestamp'], '%Y-%m-%d %H:%M:%S')
                 model = (last['model'] or '')[:28]
                 branch = f"  [{last['git_branch']}]" if last['git_branch'] else ''
                 print(sep('Last Turn'))
@@ -429,7 +430,7 @@ def cmd_forecast():
     now       = datetime.now()
 
     hourly = conn.execute("""
-        SELECT substr(timestamp,1,13) as hour,
+        SELECT strftime('%Y-%m-%dT%H', timestamp, 'localtime') as hour,
                COALESCE(model,'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
@@ -442,13 +443,13 @@ def cmd_forecast():
         SELECT COALESCE(model,'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-        FROM turns WHERE substr(timestamp,1,10)=? GROUP BY model
+        FROM turns WHERE date(timestamp, 'localtime')=? GROUP BY model
     """, (today_str,)).fetchall()
 
     dow_rows = conn.execute("""
         SELECT strftime('%w', day) as dow, AVG(daily_tok) as avg_tok
         FROM (
-            SELECT substr(timestamp,1,10) as day,
+            SELECT date(timestamp, 'localtime') as day,
                    SUM(input_tokens+output_tokens) as daily_tok
             FROM turns
             WHERE timestamp >= datetime('now','-28 days')
@@ -457,7 +458,7 @@ def cmd_forecast():
     """).fetchall()
 
     peak = conn.execute("""
-        SELECT substr(timestamp,1,10) as day,
+        SELECT date(timestamp, 'localtime') as day,
                SUM(input_tokens+output_tokens) as total
         FROM turns GROUP BY day ORDER BY total DESC LIMIT 1
     """).fetchone()
@@ -610,7 +611,7 @@ def cmd_export():
     params = []
     if range_days:
         cutoff = (date.today() - timedelta(days=range_days)).isoformat()
-        query += " WHERE last_timestamp >= ?"
+        query += " WHERE date(last_timestamp, 'localtime') >= ?"
         params.append(cutoff)
     query += " ORDER BY last_timestamp DESC"
 
@@ -759,8 +760,8 @@ def cmd_replay():
     print(f"  Branch:   {session['git_branch'] or '(none)'}")
     print(f"  Model:    {session['model']}")
     print(f"  Turns:    {session['turn_count']}")
-    print(f"  Period:   {(session['first_timestamp'] or '')[:19]} -> "
-          f"{(session['last_timestamp'] or '')[:19]}")
+    print(f"  Period:   {to_local(session['first_timestamp'], '%Y-%m-%d %H:%M:%S')} -> "
+          f"{to_local(session['last_timestamp'], '%Y-%m-%d %H:%M:%S')}")
     hr()
     print()
 
@@ -768,7 +769,7 @@ def cmd_replay():
     running_tokens = 0
 
     for i, t in enumerate(turns, 1):
-        ts = (t["timestamp"] or "")[:19].replace("T", " ")
+        ts = to_local(t["timestamp"], "%Y-%m-%d %H:%M:%S")
         model = t["model"] or "unknown"
         inp = t["input_tokens"] or 0
         out = t["output_tokens"] or 0
@@ -824,7 +825,7 @@ def cmd_branches():
                COUNT(*) as sessions,
                GROUP_CONCAT(DISTINCT project_name) as projects
         FROM sessions
-        WHERE last_timestamp >= ?
+        WHERE date(last_timestamp, 'localtime') >= ?
         GROUP BY branch
         ORDER BY inp + out DESC
     """, (cutoff,)).fetchall()
@@ -1294,7 +1295,7 @@ def cmd_graph():
                SUM(turn_count) as turns,
                SUM(total_input_tokens + total_output_tokens) as tokens
         FROM sessions
-        WHERE last_timestamp >= ?
+        WHERE date(last_timestamp, 'localtime') >= ?
         GROUP BY project, branch, model
         ORDER BY tokens DESC
         LIMIT 150
@@ -1551,7 +1552,7 @@ def cmd_simulate():
         SELECT COALESCE(model, 'unknown') as model,
                SUM(input_tokens) as inp, SUM(output_tokens) as out,
                SUM(cache_read_tokens) as cr, SUM(cache_creation_tokens) as cc
-        FROM turns WHERE substr(timestamp, 1, 10) >= ?
+        FROM turns WHERE date(timestamp, 'localtime') >= ?
         GROUP BY model ORDER BY inp + out DESC
     """, (cutoff,)).fetchall()
     conn.close()
@@ -1724,7 +1725,7 @@ def cmd_redact_export():
     params = []
     if range_days:
         cutoff = (date.today() - timedelta(days=range_days)).isoformat()
-        query += " WHERE last_timestamp >= ?"
+        query += " WHERE date(last_timestamp, 'localtime') >= ?"
         params.append(cutoff)
     query += " ORDER BY last_timestamp DESC"
     rows = conn.execute(query, params).fetchall()
@@ -1798,7 +1799,7 @@ def cmd_search():
         proj = (r.get("project_name", "") or "unknown")[:28]
         model = (r.get("model", "") or "unknown")[:20]
         turns = r.get("turn_count", 0) or 0
-        last = (r.get("last_timestamp", "") or "")[:10]
+        last = to_local(r.get("last_timestamp"), "%Y-%m-%d")
         print(f"  {sid:<10} {proj:<30} {model:<22} {turns:>6} {last:>12}")
     print()
 
