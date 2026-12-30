@@ -194,6 +194,10 @@ def init_db(conn):
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_message "
         "ON turns(message_id) WHERE message_id IS NOT NULL"
     )
+    # Cost of turns already rolled up, priced at their own models when they
+    # were removed, so session costs stay right after retention runs.
+    if not _column_exists(conn, "sessions", "rolled_up_cost_usd"):
+        conn.execute("ALTER TABLE sessions ADD COLUMN rolled_up_cost_usd REAL DEFAULT 0")
 
     # Users table for multi-user management
     conn.executescript("""
@@ -278,6 +282,7 @@ def rollup_old_data(db_path=DB_PATH, retention_days: int = 90):
     from config import calc_cost
 
     conn = get_db(db_path)
+    init_db(conn)
     cutoff = (datetime.now() - timedelta(days=retention_days)).strftime("%Y-%m-%d")
 
     # Aggregate old turns into daily_rollups
@@ -311,15 +316,30 @@ def rollup_old_data(db_path=DB_PATH, retention_days: int = 90):
               r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0,
               r["turn_count"], r["session_count"], round(cost, 6)))
 
+    # Remember what the removed turns cost, per session and at their own
+    # models, before the detail is gone.
+    for r in conn.execute("""
+        SELECT session_id, model,
+               SUM(input_tokens) AS inp, SUM(output_tokens) AS out,
+               SUM(cache_read_tokens) AS cr, SUM(cache_creation_tokens) AS cc,
+               SUM(COALESCE(cache_creation_1h_tokens, 0)) AS cc1h
+        FROM turns WHERE date(timestamp, 'localtime') < ?
+        GROUP BY session_id, model
+    """, (cutoff,)).fetchall():
+        conn.execute(
+            "UPDATE sessions SET rolled_up_cost_usd = COALESCE(rolled_up_cost_usd, 0) + ? "
+            "WHERE session_id = ?",
+            (calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0,
+                       r["cc"] or 0, r["cc1h"] or 0), r["session_id"]))
+
     # Delete old turns
     deleted = conn.execute(
         "DELETE FROM turns WHERE date(timestamp, 'localtime') < ?", (cutoff,)
     ).rowcount
 
-    if deleted > 0:
-        conn.execute("VACUUM")
-
     conn.commit()
+    if deleted > 0:
+        conn.execute("VACUUM")   # must run outside a transaction
     conn.close()
 
     return {"rolled_up_days": len(rows), "deleted_turns": deleted, "cutoff": cutoff}

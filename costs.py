@@ -31,11 +31,17 @@ def session_cost_map(conn) -> dict:
         s = seen.setdefault(sid, [0, 0, 0, 0])
         s[0] += r[2] or 0; s[1] += r[3] or 0; s[2] += r[4] or 0; s[3] += r[5] or 0
 
-    for r in conn.execute("""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+    rolled = "COALESCE(rolled_up_cost_usd, 0)" if "rolled_up_cost_usd" in cols else "0"
+    for r in conn.execute(f"""
         SELECT session_id, model, total_input_tokens, total_output_tokens,
-               total_cache_read, total_cache_creation FROM sessions
+               total_cache_read, total_cache_creation, {rolled} FROM sessions
     """):
         sid = r[0]
+        if r[6]:
+            # Turns removed by retention were priced at their own models then.
+            cost[sid] = cost.get(sid, 0.0) + r[6]
+            continue
         s = seen.get(sid, [0, 0, 0, 0])
         rest = [max(0, (r[2] or 0) - s[0]), max(0, (r[3] or 0) - s[1]),
                 max(0, (r[4] or 0) - s[2]), max(0, (r[5] or 0) - s[3])]
