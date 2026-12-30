@@ -738,7 +738,7 @@ class APIHandler(BaseHTTPRequestHandler):
             "description": "POST custom pricing JSON to simulate costs",
             "current_pricing": dict(PRICING),
             "example_body": {
-                "pricing": {"claude-sonnet-4-6": {"input": 3.0, "output": 15.0, "cache_write": 3.75, "cache_read": 0.30}},
+                "pricing": {"claude-sonnet-4-6": {"input": 3.0, "output": 15.0, "cache_write": 3.75, "cache_write_1h": 6.0, "cache_read": 0.30}},
                 "days": 30
             }
         })

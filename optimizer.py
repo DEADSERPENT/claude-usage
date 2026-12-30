@@ -26,9 +26,9 @@ def _model_tier(model: str) -> str:
 def _tier_pricing(tier: str) -> dict:
     """Get representative pricing for a model tier."""
     tier_map = {
-        "opus":   "claude-opus-4-6",
-        "sonnet": "claude-sonnet-4-6",
-        "haiku":  "claude-haiku-4-6",
+        "opus":   "claude-opus-5-6",
+        "sonnet": "claude-sonnet-5-6",
+        "haiku":  "claude-haiku-5-5",
     }
     key = tier_map.get(tier, "default")
     return PRICING.get(key, PRICING["default"])
